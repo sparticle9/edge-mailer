@@ -1,7 +1,8 @@
-import { cloudflareTest } from '@cloudflare/vitest-pool-workers'
+import { cloudflareTest } from '@cloudflare/vitest-plugin'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  envDir: false,
   plugins: [
     cloudflareTest({
       wrangler: { configPath: './test/cloudflare-worker/wrangler.toml' },

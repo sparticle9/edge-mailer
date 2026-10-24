@@ -5,7 +5,7 @@
 Configure the Worker compatibility date:
 
 ```toml
-compatibility_date = "2026-05-18"
+compatibility_date = "2026-10-19"
 ```
 
 Edge Mailer uses Workers-native APIs and does not require `nodejs_compat`.
@@ -102,11 +102,24 @@ is `delivery_unknown`; a boolean transient flag alone is not a retry policy.
 
 ## Local Checks
 
-Install dependencies:
+Install the exact Node, pnpm and Deno versions from `mise.toml`, then install
+dependencies from the lockfile:
 
 ```sh
-pnpm install
+mise install
+mise exec -- pnpm install --frozen-lockfile
 ```
+
+Run the commands below inside `mise exec -- <command>` unless the pinned tools
+are already active in your shell. CI, release and sample-deployment workflows
+read the same mise configuration; they do not select floating runtime versions.
+
+The Workers test integration uses `@cloudflare/vitest-plugin` (the renamed
+Workers pool) with Vitest 5 and Vite 8. TypeScript stays on the latest 6.x
+compiler because tsup's declaration bundler needs the legacy JavaScript compiler
+API removed in TypeScript 7. Node types follow Node 24 rather than the latest
+non-LTS Node major. Development-only Undici and Zod patches remain in
+`pnpm-workspace.yaml` until upstream Workers tools include the fixed versions.
 
 Run the unit tests:
 

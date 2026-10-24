@@ -1,5 +1,5 @@
 // @deno-types="npm:@types/smtp-server@3.5.13"
-import { SMTPServer, type SMTPServerOptions } from 'npm:smtp-server@3.18.4'
+import { SMTPServer, type SMTPServerOptions } from 'npm:smtp-server@3.21.1'
 import {
   DenoMailer,
   LogLevel,
