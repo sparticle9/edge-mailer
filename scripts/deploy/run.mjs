@@ -1,26 +1,12 @@
-import {
-  mkdtemp,
-  mkdir,
-  copyFile,
-  lstat,
-  writeFile,
-  rm,
-} from 'node:fs/promises'
+import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { deploymentConfig, runtimeEnv, dotenv } from './config.mjs'
+import { deploymentConfig, runtimeEnv } from './config.mjs'
 
 class DeploymentError extends Error {}
 
-export const denoCLI = [
-  'run',
-  '--no-config',
-  '--no-lock',
-  '-A',
-  'jsr:@deno/deploy@0.0.9904',
-]
 export async function verifyDeployment(
   url,
   token,
@@ -86,38 +72,6 @@ export async function verifyDeployment(
       )
   }
 }
-export async function stageDenoSource(root, destination) {
-  // Upload a positive allowlist, never the checkout containing local env files.
-  await mkdir(join(destination, 'sample/deno-smtp'), { recursive: true })
-  const listed = spawnSync('git', ['ls-files', '-z', '--', 'src'], {
-    cwd: root,
-    encoding: 'utf8',
-  })
-  if (listed.status !== 0)
-    throw new DeploymentError('Could not enumerate tracked source files')
-  for (const path of listed.stdout
-    .split('\0')
-    .filter(path => path.endsWith('.ts'))) {
-    if (!(await lstat(join(root, path))).isFile())
-      throw new DeploymentError('Source upload cannot contain symlinks')
-    await mkdir(resolve(destination, path, '..'), { recursive: true })
-    await copyFile(join(root, path), join(destination, path))
-  }
-  await copyFile(
-    join(root, 'sample/http.ts'),
-    join(destination, 'sample/http.ts'),
-  )
-  await copyFile(
-    join(root, 'sample/deno-smtp/main.ts'),
-    join(destination, 'sample/deno-smtp/main.ts'),
-  )
-  await writeFile(
-    join(destination, 'deno.json'),
-    JSON.stringify({
-      compilerOptions: { lib: ['deno.ns', 'dom', 'dom.iterable', 'esnext'] },
-    }),
-  )
-}
 export async function deploy(
   config,
   {
@@ -127,6 +81,8 @@ export async function deploy(
     sendTestEmail = false,
   } = {},
 ) {
+  if (config.target !== 'cloudflare')
+    throw new DeploymentError('Only Cloudflare Workers deployment is supported')
   const temporary = await mkdtemp(join(tmpdir(), 'edge-mailer-deploy-'))
   const env = { ...process.env }
   // The full GitHub bundle should not reach child tools or the deployed runtime.
@@ -150,94 +106,29 @@ export async function deploy(
   }
   try {
     const runtime = runtimeEnv(config)
-    let url
-    if (config.target === 'cloudflare') {
-      env.CLOUDFLARE_API_TOKEN = config.env.CLOUDFLARE_API_TOKEN
-      env.CLOUDFLARE_ACCOUNT_ID = config.env.CLOUDFLARE_ACCOUNT_ID
-      const file = join(temporary, 'runtime.json')
-      await writeFile(file, JSON.stringify(runtime), { mode: 0o600 })
-      const output = execute('Cloudflare deployment', 'pnpm', [
-        'exec',
-        'wrangler',
-        'deploy',
-        '--config',
-        'sample/cloudflare-worker-smtp/wrangler.toml',
-        '--name',
-        config.env.CLOUDFLARE_WORKER_NAME,
-        '--secrets-file',
-        file,
-      ])
-      url = output.match(/https:\/\/[a-z0-9.-]+\.workers\.dev\b/i)?.[0]
-    } else {
-      env.DENO_DEPLOY_TOKEN = config.env.DENO_DEPLOY_TOKEN
-      const source = join(temporary, 'source')
-      await stageDenoSource(root, source)
-      const flags = [
-        '--json',
-        '--non-interactive',
-        '--org',
-        config.env.DENO_DEPLOY_ORG,
-        '--app',
-        config.env.DENO_DEPLOY_APP,
-      ]
-      const result = run('deno', [...denoCLI, 'apps', 'get', ...flags], {
-        cwd: source,
-        env,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 60_000,
-      })
-      if (result.error || ![0, 4].includes(result.status))
-        throw new DeploymentError(
-          'Deno app lookup failed; check token, organization and app settings',
-        )
-      if (result.status === 4)
-        execute(
-          'Deno app creation',
-          'deno',
-          [
-            ...denoCLI,
-            'create',
-            ...flags,
-            '--source',
-            'local',
-            '--runtime-mode',
-            'dynamic',
-            '--entrypoint',
-            'sample/deno-smtp/main.ts',
-            '--region',
-            'global',
-            '--do-not-use-detected-build-config',
-            '.',
-          ],
-          { cwd: source },
-        )
-      const file = join(temporary, 'runtime.env')
-      await writeFile(file, dotenv(runtime), { mode: 0o600 })
-      execute(
-        'Deno runtime settings',
-        'deno',
-        [...denoCLI, 'env', 'load', file, '--replace', ...flags],
-        { cwd: source },
-      )
-      execute(
-        'Deno deployment',
-        'deno',
-        [...denoCLI, ...flags, '--prod', '.'],
-        { cwd: source },
-      )
-      const output = execute(
-        'Deno app status',
-        'deno',
-        [...denoCLI, 'apps', 'get', ...flags],
-        { cwd: source },
-      )
-      try {
-        url = JSON.parse(output).productionUrl
-      } catch {
-        throw new DeploymentError('Deno returned invalid app status')
-      }
-    }
+    env.CLOUDFLARE_API_TOKEN = config.env.CLOUDFLARE_API_TOKEN
+    env.CLOUDFLARE_ACCOUNT_ID = config.env.CLOUDFLARE_ACCOUNT_ID
+    const file = join(temporary, 'runtime.json')
+    await writeFile(file, JSON.stringify(runtime), { mode: 0o600 })
+    const output = execute('Cloudflare deployment', 'pnpm', [
+      'exec',
+      'wrangler',
+      'deploy',
+      '--config',
+      'sample/cloudflare-worker-smtp/wrangler.toml',
+      '--env-file',
+      '/dev/null',
+      '--name',
+      config.env.CLOUDFLARE_WORKER_NAME,
+      ...(config.env.CLOUDFLARE_CUSTOM_DOMAIN
+        ? ['--domain', config.env.CLOUDFLARE_CUSTOM_DOMAIN]
+        : []),
+      '--secrets-file',
+      file,
+    ])
+    const url = config.env.CLOUDFLARE_CUSTOM_DOMAIN
+      ? `https://${config.env.CLOUDFLARE_CUSTOM_DOMAIN}`
+      : output.match(/https:\/\/[a-z0-9.-]+\.workers\.dev\b/i)?.[0]
     if (!url)
       throw new DeploymentError(
         'Deployment completed but no public URL was returned; inspect the provider dashboard',

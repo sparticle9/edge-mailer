@@ -1,28 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  mkdtemp,
-  writeFile,
-  readFile,
-  rm,
-  readdir,
-  stat,
-} from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { parseEnv } from 'node:util'
-import {
-  deploymentConfig,
-  runtimeEnv,
-  dotenv,
-} from '../../scripts/deploy/config.mjs'
+import { deploymentConfig, runtimeEnv } from '../../scripts/deploy/config.mjs'
 import { uploadConfig } from '../../scripts/deploy/setup.mjs'
-import {
-  deploy,
-  verifyDeployment,
-  stageDenoSource,
-} from '../../scripts/deploy/run.mjs'
+import { deploy, verifyDeployment } from '../../scripts/deploy/run.mjs'
 
 const root = process.cwd()
 const common = {
@@ -39,33 +24,26 @@ const cf = () =>
     CLOUDFLARE_API_TOKEN: 'fixture-cloudflare-token',
     CLOUDFLARE_WORKER_NAME: 'edge-mailer-test',
   })
-const deno = () =>
-  deploymentConfig('deno', {
-    ...common,
-    DENO_ACCESS_TOKEN: 'fixture-deno-token',
-    DENO_DEPLOY_ORG: 'example-org',
-    DENO_DEPLOY_APP: 'edge-mailer-test',
-  })
 const success = stdout => ({ status: 0, stdout: stdout || '', stderr: '' })
 
 test('normalizes existing aliases and excludes unrelated env values and provider credentials from runtime', () => {
-  const config = deploymentConfig('deno', {
-    ...common,
+  const config = deploymentConfig('cloudflare', {
+    ...cf().env,
+    SMTP_TO: '',
+    TEST_RECIPIENT_EMAIL: common.TEST_RECIPIENT_EMAIL,
     DENO_ACCESS_TOKEN: 'fixture',
-    DENO_DEPLOY_ORG: 'org',
-    DENO_DEPLOY_APP: 'app',
     GH_TOKEN: 'must-not-upload',
     UNRELATED_PASSWORD: 'must-not-upload',
   })
   assert.equal(config.env.SMTP_TO, 'recipient@example.com')
-  assert.equal(config.env.DENO_DEPLOY_TOKEN, 'fixture')
+  assert.equal(config.env.DENO_ACCESS_TOKEN, undefined)
   assert.equal(config.env.GH_TOKEN, undefined)
   assert.equal(config.env.UNRELATED_PASSWORD, undefined)
-  assert.equal(runtimeEnv(config).DENO_DEPLOY_TOKEN, undefined)
+  assert.equal(runtimeEnv(config).CLOUDFLARE_API_TOKEN, undefined)
   assert.equal(config.env.SMTP_TLS_POLICY, 'require-starttls')
 })
 
-test('rejects missing values, short authorization tokens and unsafe settings without disclosing values', () => {
+test('rejects unsupported targets and unsafe settings without disclosing values', async () => {
   for (const changes of [
     { SMTP_PASSWORD: '' },
     { SAMPLE_SEND_TOKEN: 'short' },
@@ -73,13 +51,39 @@ test('rejects missing values, short authorization tokens and unsafe settings wit
     { SMTP_HOST: 'bad\nsecret' },
     { SMTP_POOL_MAX_CONNECTIONS: 'NaN' },
     { DKIM_DOMAIN: 'example.com' },
+    ...[
+      'https://mail.example.com',
+      'mail.example.com/path',
+      'mail.example.com?token=secret',
+      'mail.example.com:443',
+      '*.example.com',
+      'mail..example.com',
+      '-mail.example.com',
+      '127.0.0.1',
+      'sample.example.workers.dev',
+    ].map(CLOUDFLARE_CUSTOM_DOMAIN => ({ CLOUDFLARE_CUSTOM_DOMAIN })),
   ]) {
     assert.throws(() =>
       deploymentConfig('cloudflare', { ...cf().env, ...changes }),
     )
   }
   assert.throws(() => deploymentConfig('unknown', {}), /Target/)
-  assert.throws(() => deploymentConfig('deno', []), /env object/)
+  assert.throws(() => deploymentConfig('cloudflare', []), /env object/)
+  assert.throws(
+    () => deploymentConfig('deno', {}),
+    /Deno Deploy is no longer supported/,
+  )
+  await assert.rejects(
+    deploy(
+      { target: 'deno', env: cf().env },
+      {
+        run() {
+          throw new Error('Unexpected deployment attempt')
+        },
+      },
+    ),
+    /Only Cloudflare Workers deployment is supported/,
+  )
 })
 
 test('makes OAuth selection explicit and prevents stale-password fallback on the runtime', () => {
@@ -183,6 +187,7 @@ test('Cloudflare handoff creates a private runtime-only file and removes it afte
   const url = await deploy(config, {
     run(command, args, options) {
       assert.equal(command, 'pnpm')
+      assert.equal(args[args.indexOf('--env-file') + 1], '/dev/null')
       runtimeFile = args.at(-1)
       assert.equal(
         options.env.CLOUDFLARE_API_TOKEN,
@@ -207,6 +212,45 @@ test('Cloudflare handoff creates a private runtime-only file and removes it afte
   await assert.rejects(readFile(runtimeFile), { code: 'ENOENT' })
 })
 
+test('a different account and custom domain select the deployment and verification target, not runtime secrets', async () => {
+  const config = deploymentConfig('cloudflare', {
+    ...cf().env,
+    CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
+    CLOUDFLARE_WORKER_NAME: 'another-mailer',
+    CLOUDFLARE_CUSTOM_DOMAIN: 'Mail.Other-Account.Example',
+  })
+  let runtimeFile
+  try {
+    const url = await deploy(config, {
+      run(_command, args, options) {
+        assert.equal(options.env.CLOUDFLARE_ACCOUNT_ID, '1'.repeat(32))
+        assert.equal(args[args.indexOf('--name') + 1], 'another-mailer')
+        assert.equal(
+          args[args.indexOf('--domain') + 1],
+          'mail.other-account.example',
+        )
+        runtimeFile = args.at(-1)
+        // Both URLs may appear; never verify the old workers.dev alias instead.
+        return success(
+          'https://old.example.workers.dev\nhttps://mail.other-account.example',
+        )
+      },
+      async verify(url, token, send) {
+        assert.equal(url, 'https://mail.other-account.example')
+        assert.equal(token, common.SAMPLE_SEND_TOKEN)
+        assert.equal(send, false)
+        const runtime = JSON.parse(await readFile(runtimeFile, 'utf8'))
+        assert.equal(runtime.CLOUDFLARE_ACCOUNT_ID, undefined)
+        assert.equal(runtime.CLOUDFLARE_CUSTOM_DOMAIN, undefined)
+      },
+    })
+    assert.equal(url, 'https://mail.other-account.example')
+    await assert.rejects(readFile(runtimeFile), { code: 'ENOENT' })
+  } finally {
+    if (runtimeFile) await rm(runtimeFile, { force: true })
+  }
+})
+
 test('temporary secrets are also removed on provider failure and raw output is withheld', async () => {
   let file
   await assert.rejects(
@@ -221,109 +265,6 @@ test('temporary secrets are also removed on provider failure and raw output is w
       !error.message.includes(common.SMTP_PASSWORD),
   )
   await assert.rejects(readFile(file), { code: 'ENOENT' })
-})
-
-test('Deno uploads only tracked library source and the runnable sample, without repo/env metadata', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'edge-mailer-stage-test-'))
-  try {
-    await stageDenoSource(root, dir)
-    assert.deepEqual((await readdir(dir)).sort(), [
-      'deno.json',
-      'sample',
-      'src',
-    ])
-    assert.deepEqual((await readdir(join(dir, 'sample'))).sort(), [
-      'deno-smtp',
-      'http.ts',
-    ])
-    assert.deepEqual(await readdir(join(dir, 'sample/deno-smtp')), ['main.ts'])
-    const files = await readdir(dir, { recursive: true })
-    assert(!files.some(path => /(^|\/)\.env|\.git|node_modules/.test(path)))
-    const check = spawnSync(
-      'deno',
-      [
-        'check',
-        '--no-lock',
-        '--config',
-        join(dir, 'deno.json'),
-        join(dir, 'sample/deno-smtp/main.ts'),
-      ],
-      { encoding: 'utf8' },
-    )
-    assert.equal(check.status, 0, check.stderr)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('Deno creates a missing app, loads env, deploys, and checks its returned URL', async () => {
-  const calls = []
-  await deploy(deno(), {
-    run(command, args, options) {
-      assert.equal(command, 'deno')
-      assert(args.includes('jsr:@deno/deploy@0.0.9904'))
-      assert.equal(options.env.DENO_DEPLOY_TOKEN, 'fixture-deno-token')
-      assert(!args.includes('fixture-deno-token'))
-      calls.push(args)
-      if (calls.length === 1) return { status: 4, stderr: 'not found' }
-      return success(
-        JSON.stringify({
-          productionUrl: 'https://edge-mailer-test.example-org.deno.net',
-        }),
-      )
-    },
-    verify: async () => {},
-  })
-  assert.equal(calls.length, 5)
-  assert(calls[1].includes('create'))
-  assert(calls[2].includes('load'))
-  assert(calls[3].includes('--prod'))
-})
-
-test('Deno reuses an existing app and never treats auth/network errors as missing apps', async () => {
-  const calls = []
-  await deploy(deno(), {
-    run(_command, args) {
-      calls.push(args)
-      return success(
-        JSON.stringify({ productionUrl: 'https://app.example.deno.net' }),
-      )
-    },
-    verify: async () => {},
-  })
-  assert(!calls.some(args => args.includes('create')))
-  for (const status of [3, 6]) {
-    let count = 0
-    await assert.rejects(
-      deploy(deno(), {
-        run() {
-          count++
-          return { status, stderr: common.SMTP_PASSWORD }
-        },
-      }),
-      /lookup failed/,
-    )
-    assert.equal(count, 1)
-  }
-})
-
-test('dotenv serialization preserves quotes, dollar signs, backslashes and multiline key material', async () => {
-  const values = {
-    PASSWORD: 'quote " and \' $HOME \\ end',
-    DKIM_PRIVATE_KEY: 'line 1\nline 2\n',
-  }
-  const result = spawnSync(
-    'deno',
-    [
-      'eval',
-      '--no-config',
-      '--no-lock',
-      'import { parse } from "jsr:@std/dotenv@0.225.7/parse"; const input = await new Response(Deno.stdin.readable).text(); console.log(JSON.stringify(parse(input)));',
-    ],
-    { input: dotenv(values), encoding: 'utf8' },
-  )
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(JSON.parse(result.stdout), values)
 })
 
 test('default verification performs no authorized send; explicit opt-in sends once', async () => {

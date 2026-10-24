@@ -41,7 +41,7 @@ export async function main(args = process.argv.slice(2)) {
   })
   if (values.help) {
     console.log(
-      'pnpm deploy:setup <cloudflare|deno> --env-file .env.deploy.<target> --repo OWNER/REPO [--apply] [--gh ghx]',
+      'pnpm deploy:setup cloudflare --env-file .env.deploy.cloudflare --repo OWNER/REPO [--apply] [--gh ghx]',
     )
     return
   }

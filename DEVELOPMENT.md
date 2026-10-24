@@ -229,11 +229,13 @@ Runtime sample quickstarts and hosted deployment commands live in
 [sample](sample), [sample/cloudflare-worker-smtp](sample/cloudflare-worker-smtp),
 and [sample/deno-smtp](sample/deno-smtp).
 
-Deno Deploy v2 must use the current `deno deploy` CLI. Deploy v2 runs the
-standard Deno runtime with `--allow-all`; custom Deno runtime flags cannot be
-passed. Deno Deploy support remains experimental until the live smoke matrix and
-operational guidance are broader than the current single-app SMTP acceptance
-proof.
+Cloudflare Workers is the only supported hosting target. Deno's
+[October 9, 2026 announcement](https://deno.com/blog/cloudflare) gives Deno Deploy
+six more months of operation before shutdown; this repo no longer supplies its
+deployment workflow or credential bundle. Deno CLI checks, the runtime adapter,
+and JSR package distribution remain in place. Public workflows and examples stay
+account-neutral; deployment accounts and credentials are operator configuration,
+not part of the public package.
 
 ## SMTP Core Server Suite
 

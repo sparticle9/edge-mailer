@@ -91,7 +91,7 @@ See [SECURITY.md](SECURITY.md) for trust boundaries.
 Supported today:
 
 - Cloudflare Workers outbound TCP sockets through `edge-mailer/cloudflare`.
-- Deno CLI and Deno Deploy v2 direct SMTP through `edge-mailer/deno`.
+- Deno CLI direct SMTP through `edge-mailer/deno`; hosted deployments target Cloudflare Workers only.
 - SMTP over implicit TLS on port `465`.
 - SMTP with STARTTLS on port `587`.
 - `PLAIN`, `LOGIN`, legacy `CRAM-MD5`, and token-only `XOAUTH2`
@@ -224,7 +224,7 @@ Runnable samples and deploy quickstarts live in [sample](https://github.com/spar
 
 ## Runtime Matrix
 
-| Capability              | Cloudflare Workers                                                                                                                | Deno CLI / Deno Deploy v2                                                       |
+| Capability              | Cloudflare Workers                                                                                                                | Deno CLI / self-hosted runtime                                                  |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | Import path             | `edge-mailer/cloudflare`                                                                                                          | `edge-mailer/deno`                                                              |
 | Runtime class           | `EdgeMailer`                                                                                                                      | `DenoMailer`                                                                    |
@@ -238,8 +238,12 @@ Runnable samples and deploy quickstarts live in [sample](https://github.com/spar
 | Message features        | Text, HTML, custom headers, CC/BCC, reply-to, outbound threading headers, inline/CID attachments, raw byte/Blob attachment inputs | Same shared MIME/message builder                                                |
 | Pooling and batch       | Bounded pool, `send`, `sendBatch`, `sendMany`                                                                                     | Same API and behavior                                                           |
 | DKIM                    | RSA DKIM signing before `DATA`                                                                                                    | Same DKIM implementation                                                        |
-| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated Deno SMTP tests; prior Deploy acceptance, not rerun for every release |
+| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated local Deno SMTP tests                                                |
 | Status                  | First-class edge runtime support                                                                                                  | First-class edge runtime support                                                |
+
+Cloudflare Workers is the only supported hosted deployment target following
+[Deno's hosting retirement announcement](https://deno.com/blog/cloudflare).
+The Deno runtime adapter and npm/JSR distribution remain supported separately.
 
 ## Next priorities
 

@@ -1,6 +1,5 @@
 export const secretNames = {
   cloudflare: 'EDGE_MAILER_CLOUDFLARE_DEPLOY',
-  deno: 'EDGE_MAILER_DENO_DEPLOY',
 }
 export const runtimeKeys = [
   'SMTP_HOST',
@@ -28,15 +27,17 @@ const deployKeys = {
     'CLOUDFLARE_API_TOKEN',
     'CLOUDFLARE_ACCOUNT_ID',
     'CLOUDFLARE_WORKER_NAME',
+    'CLOUDFLARE_CUSTOM_DOMAIN',
   ],
-  deno: ['DENO_DEPLOY_TOKEN', 'DENO_DEPLOY_ORG', 'DENO_DEPLOY_APP'],
 }
 function requireValue(env, key) {
   if (!env[key]?.trim()) throw new Error(`Missing ${key}`)
 }
 export function deploymentConfig(target, input) {
   if (!Object.hasOwn(secretNames, target))
-    throw new Error('Target must be cloudflare or deno')
+    throw new Error(
+      'Target must be cloudflare; Deno Deploy is no longer supported',
+    )
   if (!input || typeof input !== 'object' || Array.isArray(input))
     throw new Error('Expected an env object')
   const allowed = [...runtimeKeys, ...deployKeys[target]]
@@ -44,7 +45,6 @@ export function deploymentConfig(target, input) {
     ...input,
     SMTP_USERNAME: input.SMTP_USERNAME || input.SMTP_USER,
     SMTP_TO: input.SMTP_TO || input.TEST_RECIPIENT_EMAIL,
-    DENO_DEPLOY_TOKEN: input.DENO_DEPLOY_TOKEN || input.DENO_ACCESS_TOKEN,
   }
   const env = Object.fromEntries(
     allowed
@@ -61,7 +61,9 @@ export function deploymentConfig(target, input) {
       throw new Error(`Invalid ${key}`)
   }
   for (const key of [
-    ...deployKeys[target],
+    'CLOUDFLARE_API_TOKEN',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_WORKER_NAME',
     'SMTP_HOST',
     'SMTP_USERNAME',
     'SMTP_TO',
@@ -124,17 +126,28 @@ export function deploymentConfig(target, input) {
     for (const key of ['DKIM_DOMAIN', 'DKIM_SELECTOR', 'DKIM_PRIVATE_KEY'])
       requireValue(env, key)
   }
-  for (const key of target === 'cloudflare'
-    ? ['CLOUDFLARE_WORKER_NAME']
-    : ['DENO_DEPLOY_ORG', 'DENO_DEPLOY_APP']) {
+  for (const key of ['CLOUDFLARE_WORKER_NAME']) {
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(env[key]))
       throw new Error(`Invalid ${key}; use a lowercase slug`)
   }
-  if (
-    target === 'cloudflare' &&
-    !/^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID)
-  )
+  if (!/^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID))
     throw new Error('Invalid CLOUDFLARE_ACCOUNT_ID')
+  if (env.CLOUDFLARE_CUSTOM_DOMAIN) {
+    const domain = env.CLOUDFLARE_CUSTOM_DOMAIN.toLowerCase()
+    if (
+      domain.length > 253 ||
+      !domain.includes('.') ||
+      domain
+        .split('.')
+        .some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
+      /^\d+(?:\.\d+){3}$/.test(domain) ||
+      domain.endsWith('.workers.dev')
+    )
+      throw new Error(
+        'Invalid CLOUDFLARE_CUSTOM_DOMAIN; use a bare custom hostname',
+      )
+    env.CLOUDFLARE_CUSTOM_DOMAIN = domain
+  }
   return { version: 1, target, env }
 }
 export function runtimeEnv(config) {
@@ -142,13 +155,5 @@ export function runtimeEnv(config) {
     runtimeKeys
       .filter(key => config.env[key] !== undefined)
       .map(key => [key, config.env[key]]),
-  )
-}
-export function dotenv(env) {
-  // Deno's dotenv parser interprets quoted escapes without expanding $variables.
-  return (
-    Object.entries(env)
-      .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
-      .join('\n') + '\n'
   )
 }
