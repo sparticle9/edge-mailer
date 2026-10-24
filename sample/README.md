@@ -2,8 +2,8 @@
 
 This folder contains runnable SMTP samples for the two supported runtime lanes.
 It also includes application starters for Cloudflare Workers.
-Each runtime folder has one README with local smoke, deploy, and live smoke
-commands.
+Each runtime folder has local smoke guidance. Hosted deployment targets
+Cloudflare Workers only; the Deno sample remains a local/self-hosted runtime example.
 
 `sample/` is deliberately different from `test/`: samples are user-facing,
 deployable starting points for real SMTP credentials, while `test/` is the
@@ -13,7 +13,7 @@ copy/adapt workflows, but they are not shipped inside the npm or JSR package.
 | Runtime            | Folder                                           | Live deploy target              | Direct SMTP support                                | Current proof                                                      |
 | ------------------ | ------------------------------------------------ | ------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------ |
 | Cloudflare Workers | [cloudflare-worker-smtp](cloudflare-worker-smtp) | `workers.dev` or a Worker route | `cloudflare:sockets` outbound TCP                  | Local Wrangler smoke and live `workers.dev` SMTP acceptance passed |
-| Deno               | [deno-smtp](deno-smtp)                           | Deno CLI or Deno Deploy v2      | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` | Local Deno smoke and live Deno Deploy v2 SMTP acceptance passed    |
+| Deno               | [deno-smtp](deno-smtp)                           | Local / self-hosted Deno        | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` | Local Deno SMTP tests                                              |
 
 ## Fast Path
 
@@ -21,7 +21,7 @@ Choose one runtime:
 
 - Use Cloudflare Workers when your application already runs on Workers or you
   want a small hosted mail sender on `workers.dev`.
-- Use Deno when you want a plain Deno server locally or a Deno Deploy v2 app.
+- Use Deno when you want a plain Deno server locally or on your own host.
 
 Common SMTP environment names live in the root `env.example`.
 Copy the section you need into a local env file and fill in values.
