@@ -1,4 +1,14 @@
 import { execFileSync } from 'node:child_process'
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  writeFile,
+  rm,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 const [archive] = JSON.parse(
   execFileSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' }),
@@ -36,3 +46,75 @@ for (const path of [
 console.log(
   `Package contents OK: ${archive.files.length} files, ${archive.size} bytes packed`,
 )
+
+// Compile against the actual archive, without checkout-only declarations or files.
+const temporary = await mkdtemp(join(tmpdir(), 'edge-mailer-package-check-'))
+try {
+  const [packed] = JSON.parse(
+    execFileSync('npm', ['pack', '--json', '--pack-destination', temporary], {
+      encoding: 'utf8',
+    }),
+  )
+  const installed = join(temporary, 'node_modules/edge-mailer')
+  await mkdir(installed, { recursive: true })
+  execFileSync('tar', [
+    '-xzf',
+    join(temporary, packed.filename),
+    '-C',
+    installed,
+    '--strip-components=1',
+  ])
+  const manifest = JSON.parse(
+    await readFile(join(installed, 'package.json'), 'utf8'),
+  )
+  for (const conditions of Object.values(manifest.exports)) {
+    for (const target of Object.values(conditions)) {
+      await access(join(installed, target))
+    }
+  }
+  const consumer = `
+import { EdgeMailer, cloudflareSocketConnector } from 'edge-mailer'
+import { EdgeMailer as CloudflareMailer } from 'edge-mailer/cloudflare'
+import { DenoMailer, createDenoSocketConnector } from 'edge-mailer/deno'
+export const cloudflareConnector = cloudflareSocketConnector
+export const denoConnector = createDenoSocketConnector()
+export const send = EdgeMailer.send
+export const sendCloudflare = CloudflareMailer.send
+export const sendDeno = DenoMailer.send
+export const pool = CloudflareMailer.createPool
+`
+  for (const extension of ['mts', 'cts']) {
+    await writeFile(join(temporary, `consumer.${extension}`), consumer)
+  }
+  await writeFile(
+    join(temporary, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ESNext',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        lib: ['ESNext', 'DOM'],
+        types: [],
+        strict: true,
+        declaration: true,
+        emitDeclarationOnly: true,
+        outDir: 'types',
+      },
+      files: ['consumer.mts', 'consumer.cts'],
+    }),
+  )
+  execFileSync(
+    process.execPath,
+    [
+      resolve('node_modules/typescript/bin/tsc'),
+      '-p',
+      join(temporary, 'tsconfig.json'),
+    ],
+    { stdio: 'inherit' },
+  )
+  console.log(
+    'Packed export targets and declarations OK: external ESM and CJS consumer inference',
+  )
+} finally {
+  await rm(temporary, { recursive: true, force: true })
+}
