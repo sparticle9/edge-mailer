@@ -241,9 +241,13 @@ Runnable samples and deploy quickstarts live in [sample](https://github.com/spar
 | Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated local Deno SMTP tests                                                |
 | Status                  | First-class edge runtime support                                                                                                  | First-class edge runtime support                                                |
 
-Cloudflare Workers is the only supported hosted deployment target following
-[Deno's hosting retirement announcement](https://deno.com/blog/cloudflare).
-The Deno runtime adapter and npm/JSR distribution remain supported separately.
+Cloudflare Workers is the only supported hosted deployment target. Following
+[the Deno team joining Cloudflare](https://deno.com/blog/cloudflare)
+([Cloudflare announcement](https://blog.cloudflare.com/deno-joins-cloudflare/)),
+the Deno runtime is scheduled for a 12-month maintenance window (through October
+2027) before sunsetting active core development; Edge Mailer is keeping its Deno
+runtime adapter and npm/JSR distribution for now and will re-evaluate as the
+ecosystem evolves.
 
 ## Next priorities
 

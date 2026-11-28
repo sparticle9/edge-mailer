@@ -31,13 +31,6 @@
 - Add first-send and use-case guidance, contribution and security reporting docs,
   automated pull-request CI, package-content checks, and patched dev tooling.
 
-Migration: use bare mailbox addresses or `{ name, email }` objects and single-line
-header values. Set a sample token before using HTTP endpoints. Handle
-`delivery_unknown` without blindly retrying. Review explicit plaintext TLS policy
-settings before upgrading.
-
-## Unreleased
-
 - Add abortable connect/send/batch operations, explicit TLS policy controls,
   no-send capability probing, and receipt TLS mode metadata.
 - Add provider profile helpers for Google Workspace, Microsoft 365, SES SMTP,
@@ -45,6 +38,21 @@ settings before upgrading.
 - Upgrade the Cloudflare Worker sample with health, capability probe, dry-run,
   and send routes.
 - Add `llms.txt` and a repo-local Edge Mailer agent skill artifact.
+
+Migration: use bare mailbox addresses or `{ name, email }` objects and single-line
+header values. Set a sample token before using HTTP endpoints. Handle
+`delivery_unknown` without blindly retrying. Review explicit plaintext TLS policy
+settings before upgrading.
+
+## 0.7.5
+
+- Add ICS calendar invite support (`icalendar` attachment generation).
+
+## 0.7.0
+
+- Add SMTP `XOAUTH2` authentication support.
+- Add typed outbound threading metadata (`Message-ID`, `In-Reply-To`, `References`).
+- Add opt-in DSN smoke capture, sectioned `env.example`, and Microsoft Graph send showcase docs.
 
 ## 0.6.5
 
