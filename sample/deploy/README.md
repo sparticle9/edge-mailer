@@ -100,6 +100,95 @@ a workflow with sending enabled. SMTP acceptance is reported separately; mailbox
 receipt is not checked. Manually confirm the test message in your destination
 mailbox when you need delivery evidence.
 
+## 4. After deployment
+
+Open the completed Actions run and expand **Deploy and verify**. Copy the HTTPS
+URL from `PASS deployed health and unauthenticated rejection`. This is a JSON
+HTTP endpoint, not a webmail UI. Keep your source env file in your secret storage;
+GitHub does not let you download the uploaded secret again.
+
+| Result | What it proves | Next step |
+| --- | --- | --- |
+| Workflow success with sending disabled | App deployed, settings present, unauthenticated sends rejected | Send one explicit test when ready |
+| `PASS one SMTP test accepted` | Your SMTP provider accepted the test message | Check the configured recipient's inbox and spam folder |
+| Message visible in the mailbox | That test reached that mailbox | Integrate with your backend |
+
+A healthy endpoint does not validate the SMTP password or prove delivery. To
+perform the next check, rerun the same workflow with `send_test_email=true` as
+shown above. This redeploys and makes one send attempt to `SMTP_TO`, with a subject
+beginning `[edge-mailer deploy test]`. Confirm receipt yourself. A timeout or
+unconfirmed send is a reason to inspect provider logs before another send attempt.
+
+### Call the deployed endpoint from your backend
+
+The Worker accepts authenticated `POST /`. The example below sends **one real
+email** to the recipient already configured on the deployed app. Run it only when
+you intend to send. Use Node 24 and your explicit `.env.deploy.cloudflare` file.
+
+```sh
+export SAMPLE_URL='https://YOUR-DEPLOYED-HOST'
+node --input-type=module <<'NODE'
+import { readFile } from 'node:fs/promises'
+import { parseEnv } from 'node:util'
+
+const { SAMPLE_SEND_TOKEN } = parseEnv(
+  await readFile('.env.deploy.cloudflare', 'utf8'),
+)
+const url = new URL(process.env.SAMPLE_URL)
+if (url.protocol !== 'https:' || !SAMPLE_SEND_TOKEN)
+  throw new Error('Set an HTTPS SAMPLE_URL and SAMPLE_SEND_TOKEN')
+
+// One attempt; no automatic retry after an ambiguous result.
+const response = await fetch(url, {
+  method: 'POST',
+  redirect: 'error',
+  signal: AbortSignal.timeout(90_000),
+  headers: {
+    Authorization: `Bearer ${SAMPLE_SEND_TOKEN}`,
+    'Content-Type': 'application/json',
+  },
+  body: JSON.stringify({
+    subject: 'My application test',
+    text: 'Hello from my backend.',
+    html: '<p>Hello from my backend.</p>',
+    attachments: [],
+  }),
+})
+const result = await response.json()
+if (!response.ok || result.accepted !== true)
+  throw new Error(`Send not confirmed (HTTP ${response.status}); inspect logs before retrying`)
+console.log({ accepted: true, messageId: result.messageId, attemptId: result.attemptId })
+NODE
+```
+
+In your application, deliver the URL and `SAMPLE_SEND_TOKEN` through backend
+configuration. Your backend calls this endpoint after authenticating its own
+users. Never put the token in browser code, a public form, or a mobile app bundle.
+Token holders can override recipients; this sample is a trusted-backend sender.
+For a public visitor form, use the [contact-form starter](../contact-form).
+For durable queued sending and retry/reconciliation, use the
+[outbox starter](../durable-outbox).
+
+### Troubleshooting and updates
+
+- **401:** use the same `SAMPLE_SEND_TOKEN` uploaded for this deployment, in an
+  `Authorization: Bearer ...` header. The Cloudflare deployment token is not
+  the endpoint token.
+- **400:** send a JSON object of at most 1 MiB. Check the runtime sample's supported
+  request fields before adding attachments or other options.
+- **Unconfigured health or failed deployment:** check the failed Actions stage,
+  correct your explicit env file, rerun `deploy:setup ... --apply`, then dispatch
+  the workflow again.
+- **SMTP failure or timeout:** check provider logs, SMTP credentials, TLS/port,
+  and sender permissions. An interrupted response can occur after acceptance;
+  inspect evidence before retrying.
+- **Accepted but no message:** check inbox/spam and your SMTP provider's delivery
+  or bounce logs. Acceptance alone does not establish mailbox receipt.
+- **Code updates:** update your repository's default branch and dispatch the
+  workflow again. The existing app is reused; do not delete it for routine updates.
+- **Credential changes:** upload the updated bundle and redeploy. Remove retired
+  runtime settings explicitly as described below.
+
 ## Secret delivery and recovery
 
 | Location                                      | Contents and ownership                                                                             |
