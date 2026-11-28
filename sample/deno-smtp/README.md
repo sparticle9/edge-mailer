@@ -10,6 +10,8 @@ For hosting, use the Cloudflare sample and its repeatable `.env.*` → GitHub
 secret → deployment flow in the [shared deployment guide](../deploy).
 Setup requires no GitHub settings-page
 entry. The workflows check health/auth by default; sending one test email is opt-in.
+After the run succeeds, follow [After deployment](../deploy#4-after-deployment)
+for the URL, first real email, backend integration, and troubleshooting.
 
 ## Env
 
