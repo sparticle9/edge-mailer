@@ -1,5 +1,19 @@
 # edge-mailer
 
+## 0.8.6
+
+- Re-export `type { EdgeSocketConnector }` from `.`, `./cloudflare`, and `./deno`
+  to preserve external ESM and CJS declaration inference.
+- Validate packed npm archive export targets and external ESM/CJS TypeScript
+  consumer compilation in `scripts/check-package.mjs`.
+- Upgrade pinned development tooling (`mise.toml`, `@cloudflare/vitest-plugin`,
+  Wrangler, Vite, Vitest, TypeScript 6, and `tsup` 9) with zero runtime
+  dependencies and clean dependency audit.
+- Focus repository sample deployment automation on configurable Cloudflare
+  Workers hosting and add post-deployment verification guides; note continued
+  Deno CLI runtime support during Deno's 12-month maintenance window in `README.md`.
+- Align historical changelog entries for `0.7.0`, `0.7.5`, and `0.8.0`.
+
 ## 0.8.5
 
 ### Runnable application starters
