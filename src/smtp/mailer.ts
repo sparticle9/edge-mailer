@@ -870,6 +870,14 @@ export class SmtpMailer {
     try {
       const composeStartedAt = Date.now()
       this.throwIfAborted(signal, 'send')
+      if (this.recipients(email).length === 0) {
+        throw new SMTPError('At least one recipient is required', {
+          stage: 'rcpt',
+          reason: 'recipient_rejected',
+          retryHint: 'do_not_retry',
+          nextAction: 'check_recipient',
+        })
+      }
       const prepared = await this.prepareEmail(email)
       this.emitStageObservation(
         'mail.compose.completed',
@@ -881,15 +889,6 @@ export class SmtpMailer {
           messageSize: prepared.size,
         },
       )
-
-      if (this.recipients(prepared.email).length === 0) {
-        throw new SMTPError('At least one recipient is required', {
-          stage: 'rcpt',
-          reason: 'recipient_rejected',
-          retryHint: 'do_not_retry',
-          nextAction: 'check_recipient',
-        })
-      }
 
       const envelopeStartedAt = Date.now()
       try {
