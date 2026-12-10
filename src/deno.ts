@@ -12,6 +12,7 @@
 export * from './email.ts'
 export * from './dkim.ts'
 export * from './icalendar.ts'
+export * from './limits.ts'
 export * from './observation.ts'
 export * from './providers.ts'
 export * from './runtime/deno.ts'

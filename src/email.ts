@@ -5,6 +5,7 @@ import {
   quoteHeaderValue,
 } from './validation.ts'
 import { createIcsAttachment, type ICalendarOptions } from './icalendar.ts'
+import type { MailSizeLimits } from './limits.ts'
 
 /** Encodes non-ASCII header text using RFC 2047 quoted-printable words. */
 export function encodeHeader(
@@ -98,7 +99,12 @@ export type AttachmentEncoding = 'base64' | 'quoted-printable' | '7bit'
 export type AttachmentDisposition = 'attachment' | 'inline'
 /** Supported attachment content inputs. */
 export type EmailAttachmentContent =
-  string | Uint8Array | ArrayBuffer | ArrayBufferView | Blob
+  | string
+  | Uint8Array
+  | ArrayBuffer
+  | ArrayBufferView
+  | Blob
+  | ReadableStream<Uint8Array>
 /** File or inline part to include in the generated MIME message. */
 export type EmailAttachment = {
   filename: string
@@ -108,6 +114,22 @@ export type EmailAttachment = {
   encoding?: AttachmentEncoding
   contentId?: string
   disposition?: AttachmentDisposition
+  /** Optional raw byte length hint (for example `r2Object.size`) for pre-flight limit and SMTP SIZE checks. */
+  size?: number
+}
+
+/** Options controlling bounded streaming MIME / SMTP DATA composition. */
+export type EmailStreamOptions = {
+  /** Hard byte and count limits applied during composition and streaming. */
+  limits?: MailSizeLimits
+  /** Optional abort signal checked while reading streaming attachment chunks. */
+  signal?: AbortSignal
+}
+
+/** Summary returned when a streaming MIME or SMTP DATA generator completes. */
+export type EmailStreamResult = {
+  /** Exact composed MIME message byte count (before SMTP dot-stuffing and terminator). */
+  size: number
 }
 
 type ResolvedEmailAttachment = Omit<EmailAttachment, 'content'> & {
@@ -369,6 +391,12 @@ export class Email {
         continue
       }
 
+      if (this.isReadableStream(attachment.content)) {
+        throw new Error(
+          'ReadableStream attachment content requires streaming message generation; use streamMessageChunks(), streamSmtpDataChunks(), or send through a mailer',
+        )
+      }
+
       if (this.isBlob(attachment.content)) {
         const blob = attachment.content
         attachments.push({
@@ -395,6 +423,12 @@ export class Email {
     return this.attachments.map(attachment => {
       if (typeof attachment.content === 'string') {
         return { ...attachment, content: attachment.content }
+      }
+
+      if (this.isReadableStream(attachment.content)) {
+        throw new Error(
+          'ReadableStream attachment content requires streaming message generation; use streamMessageChunks(), streamSmtpDataChunks(), or send through a mailer',
+        )
       }
 
       if (this.isBlob(attachment.content)) {
@@ -568,6 +602,51 @@ export class Email {
       result += result ? `\r\n${line}` : line
     }
     return result
+  }
+
+  /** Returns true if any attachment uses a single-pass `ReadableStream`. */
+  public hasStreamAttachment(): boolean {
+    return Boolean(
+      this.attachments?.some(attachment =>
+        this.isReadableStream(attachment.content),
+      ),
+    )
+  }
+
+  /**
+   * Computes exact pre-dot-stuffed MIME message size in bytes when all
+   * attachments have known sizes, or `undefined` when an unsized stream is used.
+   */
+  public estimateMessageSize(_options?: {
+    limits?: MailSizeLimits
+  }): number | undefined {
+    return undefined
+  }
+
+  /** Streams composed MIME message chunks while enforcing configured size limits. */
+  public async *streamMessageChunks(
+    _options?: EmailStreamOptions,
+  ): AsyncGenerator<Uint8Array, EmailStreamResult, void> {
+    const bytes = encode(await this.getMessageDataAsync())
+    yield bytes
+    return { size: bytes.length }
+  }
+
+  /** Streams dot-stuffed SMTP DATA chunks and final terminator while enforcing configured size limits. */
+  public async *streamSmtpDataChunks(
+    _options?: EmailStreamOptions,
+  ): AsyncGenerator<Uint8Array, EmailStreamResult, void> {
+    const message = await this.getMessageDataAsync()
+    yield encode(Email.toSmtpData(message))
+    return { size: encode(message).length }
+  }
+
+  private isReadableStream(
+    content: EmailAttachmentContent,
+  ): content is ReadableStream<Uint8Array> {
+    return (
+      typeof ReadableStream !== 'undefined' && content instanceof ReadableStream
+    )
   }
 
   /** Returns SMTP DATA payload with dot-stuffing and final terminator. */

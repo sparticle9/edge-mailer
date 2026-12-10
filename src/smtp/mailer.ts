@@ -21,6 +21,7 @@ import {
   type MailRetryHint,
 } from '../observation.ts'
 import type { EdgeSocket, EdgeSocketConnector } from '../runtime/socket.ts'
+import type { MailSizeLimits } from '../limits.ts'
 import { assertHeaderValue, assertMailbox } from '../validation.ts'
 
 /** SMTP authentication mechanisms supported by the shared SMTP client. */
@@ -464,6 +465,7 @@ export type EdgeMailerOptions = {
   socketTimeoutMs?: number
   responseTimeoutMs?: number
   observation?: MailObservationOptions | undefined
+  limits?: MailSizeLimits | undefined
   signal?: AbortSignal
 }
 
