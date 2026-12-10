@@ -1087,7 +1087,9 @@ export class SmtpMailer {
       if (!this.dkim) {
         return { email, size: estimatedSize, limits: effectiveLimits }
       }
-      const message = await email.getMessageDataAsync()
+      const message = await email.getMessageDataAsync({
+        limits: effectiveLimits,
+      })
       const messageData = await signDkimMessage(message, this.dkim)
       const signedSize = encode(messageData).length
       if (signedSize > effectiveMaxMessageBytes) {
