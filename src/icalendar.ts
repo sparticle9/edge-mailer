@@ -154,8 +154,8 @@ export function createIcsString(options: ICalendarOptions): string {
       throw new Error('Calendar date has invalid calendar components')
     }
   }
-  if (options.end < options.start) {
-    throw new Error('Calendar end must not precede start')
+  if (options.end <= options.start) {
+    throw new Error('Calendar end must be later than start')
   }
   const parameter = (name: string) => {
     assertHeaderValue(name, 'Calendar display name')

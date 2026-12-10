@@ -142,15 +142,23 @@ describe('EdgeMailer', () => {
     )
 
     it.each(['timeout', 'abort'] as const)(
-      'bounds STARTTLS upgrade by %s',
+      'bounds STARTTLS upgrade by %s and closes late upgraded sockets',
       async mode => {
         const controller = new AbortController()
         greet('250-smtp.example.com\r\n250 STARTTLS')
         mockReader.read.mockResolvedValueOnce(reply('220 upgrade'))
+        let resolveLateUpgrade!: (socket: typeof mockSocket) => void
+        const lateUpgradedSocket = {
+          readable: { getReader: () => mockReader },
+          writable: { getWriter: () => mockWriter },
+          close: vi.fn(),
+        }
         mockSocket.startTls.mockImplementation(() => {
           if (mode === 'abort')
             queueMicrotask(() => controller.abort('stop TLS'))
-          return new Promise(() => {})
+          return new Promise(resolve => {
+            resolveLateUpgrade = resolve
+          })
         })
         await expect(
           EdgeMailer.connect({ ...config, signal: controller.signal }),
@@ -165,6 +173,11 @@ describe('EdgeMailer', () => {
         })
         expect(mockSocket.close).toHaveBeenCalled()
         expect(writtenLines()).not.toContain('QUIT\r\n')
+
+        resolveLateUpgrade(lateUpgradedSocket)
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(lateUpgradedSocket.close).toHaveBeenCalledTimes(1)
       },
     )
 

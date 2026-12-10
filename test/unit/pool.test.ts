@@ -339,4 +339,69 @@ describe('SmtpConnectionPool lifecycle', () => {
     expect(mailer.send).not.toHaveBeenCalled()
     expect(mailer.close).toHaveBeenCalledTimes(1)
   })
+
+  it('releases replacement connection if waiter aborts after creation resolves but before handoff runs', async () => {
+    const firstSendGate = deferred<SmtpSendReceipt>()
+    const replacementConnectGate = deferred<SmtpMailer>()
+    const firstMailer = {
+      send: vi.fn(() => firstSendGate.promise),
+      close: vi.fn(async () => undefined),
+      isActive: vi.fn(() => true),
+    }
+    const replacementMailer = {
+      send: vi.fn(async () => receipt),
+      close: vi.fn(async () => undefined),
+      isActive: vi.fn(() => true),
+    }
+    let connectCalls = 0
+    const pool = new SmtpConnectionPool<SmtpMailer>(
+      {
+        ...options,
+        pool: {
+          maxConnections: 1,
+          maxMessagesPerConnection: 1,
+          idleTimeoutMs: 0,
+        },
+      },
+      () => {
+        connectCalls++
+        if (connectCalls === 1) {
+          return Promise.resolve(firstMailer as unknown as SmtpMailer)
+        }
+        return replacementConnectGate.promise
+      },
+    )
+
+    const firstSend = pool.send(email)
+    await flushMicrotasks()
+
+    const controller = new AbortController()
+    const queuedSend = pool.send(email, { signal: controller.signal })
+    await flushMicrotasks()
+
+    // Retiring firstMailer triggers dispatchWaiters -> createForCaller(waiter.signal).
+    firstSendGate.resolve(receipt)
+    await expect(firstSend).resolves.toBe(receipt)
+    await flushMicrotasks()
+    expect(connectCalls).toBe(2)
+
+    // Resolve the replacement connection, then abort on the exact microtask
+    // boundary between createForCaller resolving and waiter.resolve running.
+    replacementConnectGate.resolve(replacementMailer as unknown as SmtpMailer)
+    await Promise.resolve()
+    controller.abort('handoff race')
+
+    await expect(queuedSend).rejects.toMatchObject({
+      stage: 'connect',
+      reason: 'aborted',
+      cause: 'handoff race',
+    })
+    await flushMicrotasks()
+
+    // Pool slot must not be leaked; a subsequent send reuses replacementMailer.
+    await expect(pool.send(email)).resolves.toBe(receipt)
+    expect(replacementMailer.send).toHaveBeenCalledTimes(1)
+    await pool.close()
+    expect(replacementMailer.close).toHaveBeenCalledTimes(1)
+  })
 })

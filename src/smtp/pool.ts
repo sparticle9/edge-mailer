@@ -174,14 +174,24 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
 
     const startedAt = Date.now()
     return await new Promise<PooledMailer<TMailer>>((resolve, reject) => {
+      let settled = false
       const cleanup = () => signal?.removeEventListener('abort', onAbort)
       const waiter: Waiter<TMailer> = {
         resolve: client => {
           cleanup()
+          if (settled) {
+            void this.release(client)
+            return
+          }
+          settled = true
           resolve(client)
         },
         reject: reason => {
           cleanup()
+          if (settled) {
+            return
+          }
+          settled = true
           reject(reason)
         },
         startedAt,

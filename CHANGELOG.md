@@ -18,7 +18,7 @@
 - Fold emitted `DKIM-Signature` headers for RFC 5322 line-length safety (verified
   with independent Web Crypto RSA-SHA256 2048/4096-bit tests) and validate
   matching iCalendar `DATE` / `DATE-TIME` formats, UTC `DTSTAMP`, real calendar
-  dates, and `end >= start`.
+  dates, and `end > start`.
 - Document the steady-state scope and maintenance boundary (_Supported & proven
   today_, _Yet to be done_, _Out of scope_, and _Maintenance posture_), remove
   stale Deno Deploy references, and group Dependabot updates monthly with pinned

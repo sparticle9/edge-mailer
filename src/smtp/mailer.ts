@@ -1163,28 +1163,45 @@ export class SmtpMailer {
     )
     let timeoutId: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
+    let abandoned = false
+    const connectPromise = Promise.resolve(
+      this.connector.connect({
+        hostname: this.host,
+        port: this.port,
+        tls: this.secure ? 'on' : this.startTls ? 'starttls' : 'off',
+        signal: controller.signal,
+      }),
+    )
+    connectPromise.then(
+      lateSocket => {
+        if (abandoned && lateSocket !== this.socket) {
+          void Promise.resolve(lateSocket.close()).catch(() => undefined)
+        }
+      },
+      () => undefined,
+    )
 
     try {
-      const socket = await Promise.race([
-        Promise.resolve(
-          this.connector.connect({
-            hostname: this.host,
-            port: this.port,
-            tls: this.secure ? 'on' : this.startTls ? 'starttls' : 'off',
-            signal: controller.signal,
+      const socket = await this.withAbort(
+        Promise.race([
+          connectPromise,
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => {
+              timedOut = true
+              controller.abort(error)
+              reject(error)
+            }, this.socketTimeoutMs)
           }),
-        ),
-        new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(() => {
-            timedOut = true
-            controller.abort(error)
-            reject(error)
-          }, this.socketTimeoutMs)
-        }),
-      ])
+        ]),
+        this.signal,
+        'connect',
+      )
       this.socket = socket
       this.reader = socket.readable.getReader()
       this.writer = socket.writable.getWriter()
+    } catch (connectError) {
+      abandoned = true
+      throw connectError
     } finally {
       removeAbortListener()
       if (timeoutId) {
@@ -1353,14 +1370,24 @@ export class SmtpMailer {
         })
       }
       let timeoutId: ReturnType<typeof setTimeout> | undefined
+      let abandoned = false
       const timeoutError = new SMTPError('Timeout while upgrading STARTTLS', {
         stage: 'starttls',
         command,
       })
+      const upgradePromise = Promise.resolve(socket.startTls())
+      upgradePromise.then(
+        upgradedSocket => {
+          if (abandoned && upgradedSocket !== socket) {
+            void Promise.resolve(upgradedSocket.close()).catch(() => undefined)
+          }
+        },
+        () => undefined,
+      )
       try {
         this.socket = await this.withAbort(
           Promise.race([
-            Promise.resolve(socket.startTls()),
+            upgradePromise,
             new Promise<never>((_, reject) => {
               timeoutId = setTimeout(() => {
                 void this.abortConnection(timeoutError)
@@ -1371,6 +1398,9 @@ export class SmtpMailer {
           this.signal,
           'starttls',
         )
+      } catch (upgradeError) {
+        abandoned = true
+        throw upgradeError
       } finally {
         clearTimeout(timeoutId)
       }

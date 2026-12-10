@@ -287,6 +287,8 @@ describe('calendar safety and internationalization', () => {
     { start: '20260908T090061Z' },
     { end: '20260931T100000Z' },
     { start: '20260909', end: '20260908' },
+    { start: '20260908', end: '20260908' },
+    { start: '20260908T090000Z', end: '20260908T090000Z' },
     { start: '20260229', end: '20260301' },
   ])('rejects invalid calendar dates or intervals (%j)', override => {
     expect(() => createIcsString({ ...event, ...override })).toThrow('Calendar')
@@ -294,12 +296,10 @@ describe('calendar safety and internationalization', () => {
 
   it.each([
     ['20240229', '20240301'],
-    ['20000229', '20000229'],
-    ['20260908', '20260908'],
-    ['20260908T090000Z', '20260908T090000Z'],
+    ['20000229', '20000301'],
     ['20261231T235960Z', '20270101T000000Z'],
   ])(
-    'accepts valid dates, equality and leap seconds (%s to %s)',
+    'accepts valid dates, leap days, and leap seconds (%s to %s)',
     (start, end) => {
       expect(() =>
         createIcsString({

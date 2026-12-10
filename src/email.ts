@@ -656,9 +656,16 @@ export class Email {
   }
 
   private validate() {
-    if (!this.to.length) throw new Error('At least one recipient is required')
     if (this.envelope?.to !== undefined && !this.envelope.to.length) {
       throw new Error('At least one envelope recipient is required')
+    }
+    const effectiveRecipients = this.envelope?.to ?? [
+      ...this.to,
+      ...(this.cc || []),
+      ...(this.bcc || []),
+    ]
+    if (!effectiveRecipients.length) {
+      throw new Error('At least one recipient is required')
     }
     for (const user of [
       this.from,
@@ -708,7 +715,7 @@ export class Email {
   }
 
   private resolveTo() {
-    if (this.headers['To'] !== undefined) {
+    if (this.headers['To'] !== undefined || !this.to.length) {
       return
     }
     const toAddresses = this.to.map(user => {
@@ -743,17 +750,15 @@ export class Email {
   }
 
   private resolveCC() {
-    if (this.headers['CC'] !== undefined) {
+    if (this.headers['CC'] !== undefined || !this.cc?.length) {
       return
     }
-    if (this.cc) {
-      const ccAddresses = this.cc.map(user => {
-        if (user.name) {
-          return `${displayName(user.name)} <${user.email}>`
-        }
-        return user.email
-      })
-      this.headers['CC'] = ccAddresses.join(', ')
-    }
+    const ccAddresses = this.cc.map(user => {
+      if (user.name) {
+        return `${displayName(user.name)} <${user.email}>`
+      }
+      return user.email
+    })
+    this.headers['CC'] = ccAddresses.join(', ')
   }
 }

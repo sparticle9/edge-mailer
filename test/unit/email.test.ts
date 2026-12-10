@@ -11,7 +11,7 @@ describe('MIME interoperability', () => {
   }
 
   it.each([[], undefined, ''])(
-    'rejects missing primary recipients (%j)',
+    'rejects messages with no recipients in to, cc, bcc, or envelope (%j)',
     to => {
       const email = new Email({ ...message, to } as EmailOptions)
       expect(() => email.getMessageData()).toThrow(
@@ -19,6 +19,31 @@ describe('MIME interoperability', () => {
       )
     },
   )
+
+  it('allows Bcc-only, Cc-only, and envelope-only messages without an empty To header', () => {
+    const bccOnly = new Email({
+      ...message,
+      to: [],
+      bcc: 'hidden@example.com',
+    }).getMessageData()
+    expect(bccOnly).not.toMatch(/^To:/m)
+    expect(bccOnly).not.toContain('hidden@example.com')
+
+    const ccOnly = new Email({
+      ...message,
+      to: [],
+      cc: 'copy@example.com',
+    }).getMessageData()
+    expect(ccOnly).not.toMatch(/^To:/m)
+    expect(ccOnly).toContain('CC: copy@example.com')
+
+    const envelopeOnly = new Email({
+      ...message,
+      to: [],
+      envelope: { to: ['delivery@example.com'] },
+    }).getMessageData()
+    expect(envelopeOnly).not.toMatch(/^To:/m)
+  })
 
   it('rejects an explicitly empty envelope recipient list, but allows omitted overrides', () => {
     expect(() =>
