@@ -542,4 +542,50 @@ describe('Worker sample authorization', () => {
     )
     expect(allowed.status).toBe(200)
   })
+
+  it('enforces configured SMTP_MAX_* limits on /dry-run previews', async () => {
+    const baseEnv = {
+      SAMPLE_SEND_TOKEN: 'fixture-token',
+      SMTP_FROM: 'sender@example.com',
+      SMTP_TO: 'recipient@example.com',
+    }
+    const rejected = await worker.fetch(
+      new Request('https://example.com/dry-run', {
+        method: 'POST',
+        headers: { authorization: 'Bearer fixture-token' },
+        body: JSON.stringify({ attachments: [] }),
+      }),
+      { ...baseEnv, SMTP_MAX_MESSAGE_BYTES: '1' },
+    )
+    expect(rejected.status).toBe(413)
+    expect(await rejected.json()).toMatchObject({
+      limit: 'maxMessageBytes',
+      max: 1,
+    })
+
+    const rejectedAttachment = await worker.fetch(
+      new Request('https://example.com/dry-run', {
+        method: 'POST',
+        headers: { authorization: 'Bearer fixture-token' },
+        body: '{}',
+      }),
+      { ...baseEnv, SMTP_MAX_ATTACHMENT_BYTES: '1' },
+    )
+    expect(rejectedAttachment.status).toBe(413)
+    expect(await rejectedAttachment.json()).toMatchObject({
+      limit: 'maxAttachmentBytes',
+      max: 1,
+    })
+
+    const allowed = await worker.fetch(
+      new Request('https://example.com/dry-run', {
+        method: 'POST',
+        headers: { authorization: 'Bearer fixture-token' },
+        body: '{}',
+      }),
+      { ...baseEnv, SMTP_MAX_MESSAGE_BYTES: '50000' },
+    )
+    expect(allowed.status).toBe(200)
+    expect(await allowed.json()).toMatchObject({ ok: true, dryRun: true })
+  })
 })

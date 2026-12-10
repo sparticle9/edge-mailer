@@ -2045,14 +2045,10 @@ export class SmtpMailer {
           ? this.messageSizeError(error.message, 'body', error)
           : error
       // Never send RSET while the peer is still interpreting DATA. Close first,
-      // even if an attachment source is stuck and its generator cannot return.
+      // and initiate generator cleanup without waiting indefinitely on a hung source.
       await this.abortConnection(bodyError)
       if (stream) {
-        await this.withAbort(
-          stream.return({ size: 0 }).catch(() => undefined),
-          signal,
-          'body',
-        ).catch(() => undefined)
+        void stream.return({ size: 0 }).catch(() => undefined)
       }
       throw bodyError
     }

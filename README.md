@@ -141,9 +141,12 @@ These are demand-driven enhancements, not a committed roadmap:
   (`YYYYMMDDTHHMMSSZ`) and all-day dates (`YYYYMMDD`), with matching start/end
   value types. `TZID` / `VTIMEZONE` conversion, `RRULE` recurrence, and
   `VALARM` reminders are not built in.
-- **High-fanout pool controls:** pools bound `maxConnections` and support
-  `AbortSignal` cancellation. Wait-queue caps (`maxWaiters`) and write-side socket
-  deadlines remain deferred for typical short-lived serverless invocations.
+- **High-fanout pool controls & stream-source deadlines:** pools bound
+  `maxConnections`, support `AbortSignal` cancellation, and enforce per-write
+  `socketTimeoutMs` deadlines on SMTP commands and streamed `DATA`. Pool
+  wait-queue caps (`maxWaiters`) and attachment-source read deadlines remain
+  deferred; bound slow attachment streams with `AbortSignal` (such as
+  `AbortSignal.timeout(...)`).
 - **Additional runtime adapters & post-2027 Deno evaluation:** runtimes with native
   outbound TCP/STARTTLS can integrate via `EdgeSocketConnector`. The Deno adapter
   remains supported through Deno's announced October 2027 maintenance window and

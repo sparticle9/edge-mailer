@@ -1785,4 +1785,79 @@ describe('bounded streaming MIME and SMTP DATA', () => {
       collect(basic().streamSmtpDataChunks({ signal: controller.signal })),
     ).rejects.toBe(failure)
   })
+
+  it('rejects overflow without waiting on a never-settling ReadableStream cancel()', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    const input = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1, 2]))
+      },
+      cancel,
+    })
+    await expect(
+      collect(
+        basic([{ filename: 'stuck.bin', content: input }]).streamSmtpDataChunks(
+          {
+            limits: {
+              maxAttachmentBytes: 1,
+              maxTotalAttachmentBytes: 1,
+              maxMessageBytes: 10_000,
+            },
+          },
+        ),
+      ),
+    ).rejects.toMatchObject({
+      name: 'MailSizeLimitError',
+      limit: 'maxAttachmentBytes',
+    })
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['YWJj==', 'YWJj=', 'YW=j', '====', 'A', 'not base64!'])(
+    'rejects malformed base64 attachment padding or alphabet (%s)',
+    content => {
+      const email = basic([{ filename: 'bad.bin', content }])
+      expect(() =>
+        email.getMessageData({
+          limits: {
+            maxAttachmentBytes: 2,
+            maxTotalAttachmentBytes: 2,
+            maxMessageBytes: 10_000,
+          },
+        }),
+      ).toThrow('Invalid base64 attachment content')
+      expect(() =>
+        email.estimateMessageSize({
+          limits: {
+            maxAttachmentBytes: 2,
+            maxTotalAttachmentBytes: 2,
+            maxMessageBytes: 10_000,
+          },
+        }),
+      ).toThrow('Invalid base64 attachment content')
+    },
+  )
+
+  it('counts exact decoded bytes for valid unpadded and padded base64 strings', () => {
+    // 'YWJj' decodes to 'abc' (3 bytes): allowed at limit 3, rejected at limit 2.
+    const email = basic([{ filename: 'ok.bin', content: 'YWJj' }])
+    expect(() =>
+      email.getMessageData({
+        limits: {
+          maxAttachmentBytes: 2,
+          maxTotalAttachmentBytes: 2,
+          maxMessageBytes: 10_000,
+        },
+      }),
+    ).toThrow(MailSizeLimitError)
+    expect(() =>
+      email.getMessageData({
+        limits: {
+          maxAttachmentBytes: 3,
+          maxTotalAttachmentBytes: 3,
+          maxMessageBytes: 10_000,
+        },
+      }),
+    ).not.toThrow()
+  })
 })

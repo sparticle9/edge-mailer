@@ -276,8 +276,10 @@ For Cloudflare Workers, create and close pools inside a request, queue, or
 scheduled handler. Do not rely on a global SMTP socket surviving across Worker
 invocations. `pool.send(email, { signal })` cancels both waiting for a pool
 connection and the send itself. Cancellation also covers connect, STARTTLS
-upgrade, and token callbacks. Pools bound connections, not the wait queue;
-`maxWaiters` and write-side socket deadlines are not implemented.
+upgrade, and token callbacks, and socket writes enforce `socketTimeoutMs`.
+Pools bound connections, not the wait queue; `maxWaiters` and attachment-source
+read deadlines are not implemented (use `AbortSignal.timeout(...)` to bound slow
+attachment sources).
 
 ## Observation
 

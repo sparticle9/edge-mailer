@@ -189,15 +189,32 @@ function utf8Size(text: string): number {
 function base64Size(text: string) {
   let length = 0
   let padding = 0
-  let byteLength = 0
+  let seenPadding = false
   for (const char of text) {
     if (/\s/.test(char)) continue
+    if (char === '=') {
+      seenPadding = true
+      padding++
+      if (padding > 2) {
+        throw new Error('Invalid base64 attachment content')
+      }
+    } else {
+      if (seenPadding || !/^[A-Za-z0-9+/]$/.test(char)) {
+        throw new Error('Invalid base64 attachment content')
+      }
+    }
     length++
-    const code = char.codePointAt(0)!
-    byteLength += code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4
-    padding = char === '=' ? Math.min(2, padding + 1) : 0
   }
-  return { length, padding, byteLength }
+  const dataChars = length - padding
+  if (dataChars % 4 === 1 || (padding > 0 && length % 4 !== 0)) {
+    throw new Error('Invalid base64 attachment content')
+  }
+  return {
+    length,
+    padding,
+    byteLength: length,
+    decodedBytes: Math.floor((dataChars * 3) / 4),
+  }
 }
 
 function* wrappedBase64(text: string): Generator<string> {
@@ -630,8 +647,7 @@ export class Email {
     if (typeof content === 'string') {
       if ((attachment.encoding || 'base64') !== 'base64')
         return utf8Size(content)
-      const { length, padding } = base64Size(content)
-      return Math.max(0, Math.floor((length * 3) / 4) - padding)
+      return base64Size(content).decodedBytes
     }
     if (this.isReadableStream(content)) return attachment.size
     if (this.isBlob(content)) return content.size
@@ -970,9 +986,19 @@ export class Email {
     const reader = stream.getReader()
     let complete = false
     let cancellation: Promise<void> | undefined
+    const releaseLock = () => {
+      try {
+        reader.releaseLock()
+      } catch {
+        // Ignore if a pending read/cancel still holds the reader lock.
+      }
+    }
     const cancel = () => {
       // Cancellation also wakes a blocked read when the producer is idle.
-      cancellation ??= reader.cancel(signal?.reason).catch(() => {})
+      cancellation ??= reader
+        .cancel(signal?.reason)
+        .catch(() => {})
+        .finally(releaseLock)
     }
     signal?.addEventListener('abort', cancel, { once: true })
     try {
@@ -994,8 +1020,7 @@ export class Email {
     } finally {
       signal?.removeEventListener('abort', cancel)
       if (!complete) cancel()
-      if (cancellation) await cancellation
-      reader.releaseLock()
+      releaseLock()
     }
   }
 

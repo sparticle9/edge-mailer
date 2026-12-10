@@ -471,6 +471,87 @@ describe('EdgeMailer', () => {
       )
       await mailer.close()
     })
+
+    it('aborts SMTP socket promptly when a stream overflows and source cancel() never settles', async () => {
+      greet()
+      mockReader.read
+        .mockResolvedValueOnce(reply('250 sender'))
+        .mockResolvedValueOnce(reply('250 recipient'))
+        .mockResolvedValueOnce(reply('354 data'))
+      const cancel = vi.fn(() => new Promise<void>(() => {}))
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array([1, 2]))
+        },
+        cancel,
+      })
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        limits: {
+          maxAttachmentBytes: 1,
+          maxTotalAttachmentBytes: 1,
+          maxMessageBytes: 10_000,
+        },
+      })
+      await expect(
+        mailer.send({
+          ...message,
+          attachments: [{ filename: 'stuck.bin', content: input }],
+        }),
+      ).rejects.toMatchObject({
+        stage: 'body',
+        reason: 'data_rejected',
+        nextAction: 'reduce_message_size',
+      })
+      expect(cancel).toHaveBeenCalledTimes(1)
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(mailer.isActive()).toBe(false)
+      expect(writtenLines().join('')).not.toContain('\r\n.\r\n')
+      expect(writtenLines()).not.toContain('RSET\r\n')
+    })
+
+    it('closes socket promptly on write timeout even when generator cleanup never settles', async () => {
+      greet()
+      mockReader.read
+        .mockResolvedValueOnce(reply('250 sender'))
+        .mockResolvedValueOnce(reply('250 recipient'))
+        .mockResolvedValueOnce(reply('354 data'))
+      const cancel = vi.fn(() => new Promise<void>(() => {}))
+      const input = new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(new Uint8Array(64).fill(0x41))
+        },
+        cancel,
+      })
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        socketTimeoutMs: 25,
+        responseTimeoutMs: 25,
+      })
+      mockWriter.write.mockImplementation((chunk: Uint8Array) => {
+        const text = decodeWrite(chunk)
+        if (
+          text.startsWith('MAIL') ||
+          text.startsWith('RCPT') ||
+          text === 'DATA\r\n'
+        ) {
+          return Promise.resolve()
+        }
+        return new Promise(() => {})
+      })
+      await expect(
+        mailer.send({
+          ...message,
+          attachments: [{ filename: 'stall.bin', content: input }],
+        }),
+      ).rejects.toMatchObject({
+        stage: 'body',
+        message: 'Socket write timeout!',
+      })
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(mailer.isActive()).toBe(false)
+      expect(writtenLines()).not.toContain('RSET\r\n')
+    })
   })
 
   describe('hardening regressions', () => {

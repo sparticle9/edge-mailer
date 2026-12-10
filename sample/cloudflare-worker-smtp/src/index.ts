@@ -2,11 +2,13 @@ import {
   Email,
   EdgeMailer,
   LogLevel,
+  MailSizeLimitError,
   type AuthType,
   type DkimConfig,
   type EdgeMailerOptions,
   type EmailOptions,
   type MailObservationEvent,
+  type MailSizeLimits,
 } from '../../../src/cloudflare'
 import {
   isSampleAuthorized,
@@ -209,13 +211,14 @@ export default {
         return Response.json({ error: 'Unauthorized' }, { status: 401 })
       }
       let body: Partial<EmailOptions>
+      let limits: MailSizeLimits | undefined
       try {
         const maxBodyBytes =
           samplePositiveInteger(
             env.SAMPLE_MAX_BODY_BYTES,
             'SAMPLE_MAX_BODY_BYTES',
           ) ?? 1_048_576
-        sampleMailLimits(key => env[key as keyof Env])
+        ;({ limits } = sampleMailLimits(key => env[key as keyof Env]))
         body = await readSampleBody(request, maxBodyBytes)
       } catch (error) {
         return Response.json(
@@ -229,7 +232,18 @@ export default {
         )
       }
       const email = sampleEmail(env, body)
-      const message = await new Email(email).getMessageDataAsync()
+      let message: string
+      try {
+        message = await new Email(email).getMessageDataAsync({ limits })
+      } catch (error) {
+        if (error instanceof MailSizeLimitError) {
+          return Response.json(
+            { error: error.message, limit: error.limit, max: error.max },
+            { status: 413 },
+          )
+        }
+        throw error
+      }
       return Response.json({
         ok: true,
         dryRun: true,
