@@ -908,3 +908,125 @@ it('receives the complete DATA body on a real TCP server but loses the final ack
     )
   }
 })
+
+it('streams a multi-megabyte ReadableStream attachment over real TCP with exact SIZE and byte integrity', async () => {
+  const totalBytes = 2 * 1024 * 1024
+  const chunkSize = 64 * 1024
+  const server = await startServer({
+    disabledCommands: ['STARTTLS'],
+    allowInsecureAuth: true,
+    size: 10 * 1024 * 1024,
+  })
+  let produced = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (produced >= totalBytes) {
+        controller.close()
+        return
+      }
+      const next = Math.min(chunkSize, totalBytes - produced)
+      const chunk = new Uint8Array(next)
+      for (let index = 0; index < next; index++) {
+        chunk[index] = (produced + index) & 0xff
+      }
+      produced += next
+      controller.enqueue(chunk)
+    },
+  })
+
+  const mailer = await FunctionalMailer.connect({
+    ...baseConfig(server.port),
+    limits: {
+      maxAttachmentBytes: 3 * 1024 * 1024,
+      maxTotalAttachmentBytes: 3 * 1024 * 1024,
+      maxMessageBytes: 5 * 1024 * 1024,
+    },
+  })
+  try {
+    const receipt = await mailer.send({
+      from: 'sender@example.com',
+      to: 'recipient@example.com',
+      subject: 'Multi-MB streamed attachment',
+      text: 'Attached binary payload.',
+      attachments: [
+        {
+          filename: 'export.bin',
+          content: stream,
+          size: totalBytes,
+          mimeType: 'application/octet-stream',
+        },
+      ],
+    })
+    expect(receipt.responseCode).toBe(250)
+    expect(Number(server.state.mailFrom[0].args.SIZE)).toBe(receipt.size)
+    expect(server.state.messages).toHaveLength(1)
+    const raw = server.state.messages[0].raw
+    const base64Section = raw
+      .slice(raw.indexOf('Content-Transfer-Encoding: base64\r\n\r\n') + 37)
+      .split('\r\n\r\n--mixed_')[0]
+      .replace(/\s+/g, '')
+    const decoded = Buffer.from(base64Section, 'base64')
+    expect(decoded.length).toBe(totalBytes)
+    expect(decoded[0]).toBe(0)
+    expect(decoded[255]).toBe(255)
+    expect(decoded[totalBytes - 1]).toBe((totalBytes - 1) & 0xff)
+  } finally {
+    await mailer.close()
+  }
+})
+
+it('aborts TCP socket without terminator when an unsized ReadableStream overflows mid-DATA', async () => {
+  const server = await startServer({
+    disabledCommands: ['STARTTLS'],
+    allowInsecureAuth: true,
+    size: 10 * 1024 * 1024,
+  })
+  let cancelled = false
+  let sentChunks = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      sentChunks++
+      controller.enqueue(new Uint8Array(1024).fill(0x41))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+
+  const mailer = await FunctionalMailer.connect({
+    ...baseConfig(server.port),
+    limits: {
+      maxAttachmentBytes: 2048,
+      maxTotalAttachmentBytes: 2048,
+      maxMessageBytes: 16_384,
+    },
+  })
+  try {
+    await expect(
+      mailer.send({
+        from: 'sender@example.com',
+        to: 'recipient@example.com',
+        subject: 'Overflowing stream',
+        text: 'This stream exceeds maxAttachmentBytes.',
+        attachments: [
+          {
+            filename: 'too-big.bin',
+            content: stream,
+            mimeType: 'application/octet-stream',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      stage: 'body',
+      reason: 'data_rejected',
+      retryHint: 'do_not_retry',
+      nextAction: 'reduce_message_size',
+    })
+    expect(cancelled).toBe(true)
+    expect(sentChunks).toBeLessThanOrEqual(4)
+    expect(mailer.isActive()).toBe(false)
+    expect(server.state.messages).toHaveLength(0)
+  } finally {
+    await mailer.close()
+  }
+})

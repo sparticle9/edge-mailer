@@ -252,7 +252,10 @@ describe('public input and protocol security', () => {
     expect(writes.find(line => line.startsWith('MAIL'))).toContain(
       'MAIL FROM: <>',
     )
-    const data = writes.find(line => line.endsWith('\r\n.\r\n'))!
+    const dataIndex = writes.indexOf('DATA\r\n')
+    expect(dataIndex).toBeGreaterThan(-1)
+    const data = writes.slice(dataIndex + 1).join('')
+    expect(data.endsWith('\r\n.\r\n')).toBe(true)
     expect(receipt.size).toBe(
       new TextEncoder().encode(data.replace(/\r\n\.\./g, '\r\n.').slice(0, -3))
         .length,
