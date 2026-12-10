@@ -1,11 +1,16 @@
-import { decode, encode, encodeQuotedPrintable } from './utils.ts'
+import { encode } from './utils.ts'
 import {
   assertHeaderValue,
   assertMailbox,
   quoteHeaderValue,
 } from './validation.ts'
 import { createIcsAttachment, type ICalendarOptions } from './icalendar.ts'
-import type { MailSizeLimits } from './limits.ts'
+import {
+  MailSizeLimitError,
+  resolveMailSizeLimits,
+  type MailSizeLimits,
+  type ResolvedMailSizeLimits,
+} from './limits.ts'
 
 /** Encodes non-ASCII header text using RFC 2047 quoted-printable words. */
 export function encodeHeader(
@@ -132,11 +137,6 @@ export type EmailStreamResult = {
   size: number
 }
 
-type ResolvedEmailAttachment = Omit<EmailAttachment, 'content'> & {
-  content: string | Uint8Array
-  resolvedContentType?: string
-}
-
 /** High-level email message options accepted by mailer send methods. */
 export type EmailOptions = {
   from: string | User
@@ -156,6 +156,228 @@ export type EmailOptions = {
   dsnOverride?: DsnOptions
   /** If provided, generates an iCalendar .ics attachment and appends it to `attachments`. */
   icalendar?: ICalendarOptions
+}
+
+// Keep all intermediate buffers bounded, including input supplied as one huge chunk.
+const CHUNK_SIZE = 16_416
+
+function* textChunks(text: string): Generator<string> {
+  for (let offset = 0; offset < text.length;) {
+    let end = Math.min(offset + 4096, text.length)
+    const last = text.charCodeAt(end - 1)
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--
+    yield text.slice(offset, end)
+    offset = end
+  }
+}
+
+function* textBytes(text: string): Generator<Uint8Array> {
+  for (const chunk of textChunks(text)) yield encode(chunk)
+}
+
+function* byteChunks(bytes: Uint8Array): Generator<Uint8Array> {
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE)
+    yield bytes.subarray(i, i + CHUNK_SIZE)
+}
+
+function utf8Size(text: string): number {
+  let size = 0
+  for (const chunk of textBytes(text)) size += chunk.length
+  return size
+}
+
+function base64Size(text: string) {
+  let length = 0
+  let padding = 0
+  let byteLength = 0
+  for (const char of text) {
+    if (/\s/.test(char)) continue
+    length++
+    const code = char.codePointAt(0)!
+    byteLength += code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4
+    padding = char === '=' ? Math.min(2, padding + 1) : 0
+  }
+  return { length, padding, byteLength }
+}
+
+function* wrappedBase64(text: string): Generator<string> {
+  let output = ''
+  let column = 0
+  for (const char of text) {
+    if (/\s/.test(char)) continue
+    if (column === 76) {
+      output += '\r\n'
+      column = 0
+    }
+    output += char
+    column++
+    if (output.length >= CHUNK_SIZE) {
+      yield output
+      output = ''
+    }
+  }
+  if (output) yield output
+}
+
+function checkAbort(signal?: AbortSignal) {
+  if (signal?.aborted)
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
+/** Stateful bounded transfer encoder. QP mirrors encodeQuotedPrintable's lookahead rules. */
+class TransferEncoder {
+  private readonly carry = new Uint8Array(56)
+  private carryLength = 0
+  private firstBase64Line = true
+  private pendingByte: number | undefined
+  private pendingCr = false
+  private column = 0
+
+  constructor(private readonly encoding: AttachmentEncoding) {}
+
+  private base64Line(bytes: Uint8Array, tail?: Uint8Array): string {
+    const binary =
+      String.fromCharCode(...bytes) + (tail ? String.fromCharCode(...tail) : '')
+    const line = (this.firstBase64Line ? '' : '\r\n') + btoa(binary)
+    this.firstBase64Line = false
+    return line
+  }
+
+  private quotedByte(byte: number, next?: number): string {
+    if (byte === 10 || (byte === 13 && next === 10)) {
+      this.column = 0
+      return '\r\n'
+    }
+    const whitespace = byte === 32 || byte === 9
+    const escaped =
+      (byte < 32 && !whitespace) ||
+      byte > 126 ||
+      byte === 61 ||
+      (whitespace && (next === undefined || next === 10 || next === 13))
+    const token = escaped
+      ? `=${byte.toString(16).toUpperCase().padStart(2, '0')}`
+      : String.fromCharCode(byte)
+    let result = ''
+    if (this.column + token.length > 73) {
+      result = '=\r\n'
+      this.column = 0
+    }
+    this.column += token.length
+    return result + token
+  }
+
+  *push(bytes: Uint8Array): Generator<string> {
+    let output = ''
+    if (this.encoding === 'base64') {
+      let offset = 0
+      while (offset < bytes.length) {
+        if (this.carryLength || bytes.length - offset < 57) {
+          const take = Math.min(57 - this.carryLength, bytes.length - offset)
+          const tail = bytes.subarray(offset, offset + take)
+          if (this.carryLength + take === 57) {
+            output += this.base64Line(
+              this.carry.subarray(0, this.carryLength),
+              tail,
+            )
+            this.carryLength = 0
+          } else {
+            this.carry.set(tail, this.carryLength)
+            this.carryLength += take
+          }
+          offset += take
+        } else {
+          output += this.base64Line(bytes.subarray(offset, offset + 57))
+          offset += 57
+        }
+        if (output.length >= CHUNK_SIZE) {
+          yield output
+          output = ''
+        }
+      }
+    } else {
+      for (const byte of bytes) {
+        if (this.encoding === '7bit') {
+          if (byte >= 128)
+            throw new Error('7bit attachment content must contain ASCII only')
+          if (this.pendingCr) {
+            output += '\r\n'
+            this.pendingCr = false
+            if (byte === 10) continue
+          }
+          if (byte === 13) this.pendingCr = true
+          else output += byte === 10 ? '\r\n' : String.fromCharCode(byte)
+        } else {
+          if (this.pendingByte !== undefined) {
+            const previous = this.pendingByte
+            output += this.quotedByte(previous, byte)
+            if (previous === 13 && byte === 10) {
+              this.pendingByte = undefined
+              continue
+            }
+          }
+          this.pendingByte = byte
+        }
+        if (output.length >= CHUNK_SIZE) {
+          yield output
+          output = ''
+        }
+      }
+    }
+    if (output) yield output
+  }
+
+  *finish(): Generator<string> {
+    if (this.encoding === 'base64' && this.carryLength) {
+      yield this.base64Line(this.carry.subarray(0, this.carryLength))
+      this.carryLength = 0
+    } else if (
+      this.encoding === 'quoted-printable' &&
+      this.pendingByte !== undefined
+    ) {
+      yield this.quotedByte(this.pendingByte)
+      this.pendingByte = undefined
+    } else if (this.pendingCr) {
+      yield '\r\n'
+      this.pendingCr = false
+    }
+  }
+}
+
+/** Byte-oriented CRLF normalization and dot-stuffing, independent of MIME chunks. */
+class SmtpDataEncoder {
+  private atLineStart = true
+  private pendingCr = false;
+
+  *push(bytes: Uint8Array): Generator<Uint8Array> {
+    let output: number[] = []
+    for (const byte of bytes) {
+      if (this.pendingCr) {
+        output.push(13, 10)
+        this.atLineStart = true
+        this.pendingCr = false
+        if (byte === 10) continue
+      }
+      if (byte === 13) this.pendingCr = true
+      else if (byte === 10) {
+        output.push(13, 10)
+        this.atLineStart = true
+      } else {
+        if (this.atLineStart && byte === 46) output.push(46)
+        output.push(byte)
+        this.atLineStart = false
+      }
+      if (output.length >= CHUNK_SIZE) {
+        yield Uint8Array.from(output)
+        output = []
+      }
+    }
+    if (output.length) yield Uint8Array.from(output)
+  }
+
+  *finish(empty: boolean): Generator<Uint8Array> {
+    if (this.pendingCr || !this.atLineStart || empty) yield encode('\r\n')
+    yield encode('.\r\n')
+  }
 }
 
 /** Builds MIME email messages and SMTP DATA payloads from {@link EmailOptions}. */
@@ -198,6 +420,12 @@ export class Email {
 
   // Only internally generated values may contain RFC 2047 folding whitespace.
   private readonly generatedHeaders = new Map<string, string>()
+  private framing?: {
+    mixed: string
+    alternative: string
+    related: string
+    creationDate: string
+  }
 
   /** Marks this email as sent for callers tracking queued send state. */
   public setSent!: () => void
@@ -289,159 +517,198 @@ export class Email {
   }
 
   /** Returns MIME message data without SMTP dot-stuffing. */
-  public getMessageData(): string {
-    return this.buildMessageData(this.resolveAttachmentsSync())
-  }
-
-  /** Returns MIME message data, resolving Blob attachment content first. */
-  public async getMessageDataAsync(): Promise<string> {
-    return this.buildMessageData(await this.resolveAttachments())
-  }
-
-  private buildMessageData(attachments: ResolvedEmailAttachment[] | undefined) {
-    this.validate()
-    this.resolveHeader()
-
-    const headersArray: string[] = ['MIME-Version: 1.0']
-    for (const [key, value] of Object.entries(this.headers)) {
-      if (!/^[!-9;-~]+$/.test(key)) {
-        throw new Error('Invalid MIME header name')
+  public getMessageData(options?: { limits?: MailSizeLimits }): string {
+    const limits = this.prepare(options)
+    const parts: string[] = []
+    let total = 0
+    for (const piece of this.messageLayout()) {
+      const chunks =
+        typeof piece === 'string'
+          ? textChunks(piece)
+          : 'text' in piece
+            ? this.encodeText(piece.text)
+            : this.syncAttachmentChunks(piece.attachment)
+      for (const chunk of chunks) {
+        total += encode(chunk).length
+        this.checkLimit(limits, 'maxMessageBytes', total)
+        parts.push(chunk)
       }
+    }
+    return parts.join('')
+  }
+
+  /** Returns MIME message data, resolving asynchronous attachment content. */
+  public async getMessageDataAsync(options?: {
+    limits?: MailSizeLimits
+  }): Promise<string> {
+    const parts: string[] = []
+    const decoder = new TextDecoder()
+    for await (const chunk of this.streamMessageChunks(options)) {
+      parts.push(decoder.decode(chunk, { stream: true }))
+    }
+    parts.push(decoder.decode())
+    return parts.join('')
+  }
+
+  private mimeFraming() {
+    return (this.framing ??= {
+      mixed: this.generateSafeBoundary('mixed_'),
+      alternative: this.generateSafeBoundary('alternative_'),
+      related: this.generateSafeBoundary('related_'),
+      creationDate: new Date().toUTCString(),
+    })
+  }
+
+  /** Layout metadata is shared by sizing, buffered composition and streaming. */
+  private *messageLayout(): Generator<
+    string | { text: string } | { attachment: EmailAttachment }
+  > {
+    const { mixed, alternative, related } = this.mimeFraming()
+    yield 'MIME-Version: 1.0\r\n'
+    for (const [key, value] of Object.entries(this.headers)) {
+      if (!/^[!-9;-~]+$/.test(key)) throw new Error('Invalid MIME header name')
       assertHeaderValue(
         this.generatedHeaders.get(key) === value
           ? value.replace(/\r\n /g, '')
           : value,
         'MIME header value',
       )
-      if (key.toLowerCase() === 'bcc') {
-        continue
-      }
-      headersArray.push(`${key}: ${value}`)
+      if (key.toLowerCase() !== 'bcc') yield `${key}: ${value}\r\n`
     }
-    const mixedBoundary = this.generateSafeBoundary('mixed_')
-    const alternativeBoundary = this.generateSafeBoundary('alternative_')
-
-    headersArray.push(
-      `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    yield `Content-Type: multipart/mixed; boundary="${mixed}"\r\n\r\n--${mixed}\r\n`
+    const inline = (this.attachments || []).filter(
+      a => this.attachmentDisposition(a) === 'inline',
     )
-    const headers = headersArray.join('\r\n')
-
-    let emailData = `${headers}\r\n\r\n`
-    const inlineAttachments = (attachments || []).filter(
-      attachment => this.attachmentDisposition(attachment) === 'inline',
+    const regular = (this.attachments || []).filter(
+      a => this.attachmentDisposition(a) !== 'inline',
     )
-    const regularAttachments = (attachments || []).filter(
-      attachment => this.attachmentDisposition(attachment) !== 'inline',
-    )
-    const relatedBoundary = this.generateSafeBoundary('related_')
-
-    if (inlineAttachments.length) {
-      emailData += `--${mixedBoundary}\r\n`
-      emailData += `Content-Type: multipart/related; boundary="${relatedBoundary}"\r\n\r\n`
-      emailData += `--${relatedBoundary}\r\n`
-      emailData += `Content-Type: multipart/alternative; boundary="${alternativeBoundary}"\r\n\r\n`
-    } else {
-      emailData += `--${mixedBoundary}\r\n`
-      emailData += `Content-Type: multipart/alternative; boundary="${alternativeBoundary}"\r\n\r\n`
+    if (inline.length)
+      yield `Content-Type: multipart/related; boundary="${related}"\r\n\r\n--${related}\r\n`
+    yield `Content-Type: multipart/alternative; boundary="${alternative}"\r\n\r\n`
+    for (const [kind, text] of [
+      ['plain', this.text],
+      ['html', this.html],
+    ] as const) {
+      if (!text) continue
+      yield `--${alternative}\r\nContent-Type: text/${kind}; charset="UTF-8"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n`
+      yield { text }
+      yield '\r\n\r\n'
     }
-
-    if (this.text) {
-      emailData += `--${alternativeBoundary}\r\n`
-      emailData += `Content-Type: text/plain; charset="UTF-8"\r\n`
-      emailData += `Content-Transfer-Encoding: quoted-printable\r\n\r\n`
-      const encodedText = encodeQuotedPrintable(this.text)
-      emailData += `${encodedText}\r\n\r\n`
+    yield `--${alternative}--\r\n`
+    for (const attachment of inline) {
+      yield this.attachmentHeader(related, attachment)
+      yield { attachment }
+      yield '\r\n\r\n'
     }
-
-    if (this.html) {
-      emailData += `--${alternativeBoundary}\r\n`
-      emailData += `Content-Type: text/html; charset="UTF-8"\r\n`
-      emailData += `Content-Transfer-Encoding: quoted-printable\r\n\r\n`
-      const encodedHtml = encodeQuotedPrintable(this.html)
-      emailData += `${encodedHtml}\r\n\r\n`
+    if (inline.length) yield `--${related}--\r\n`
+    for (const attachment of regular) {
+      yield this.attachmentHeader(mixed, attachment)
+      yield { attachment }
+      yield '\r\n\r\n'
     }
-
-    emailData += `--${alternativeBoundary}--\r\n`
-
-    if (inlineAttachments.length) {
-      for (const attachment of inlineAttachments) {
-        emailData += this.attachmentPart(relatedBoundary, attachment)
-      }
-      emailData += `--${relatedBoundary}--\r\n`
-    }
-
-    for (const attachment of regularAttachments) {
-      emailData += this.attachmentPart(mixedBoundary, attachment)
-    }
-
-    emailData += `--${mixedBoundary}--\r\n`
-
-    return emailData.endsWith('\r\n') ? emailData : `${emailData}\r\n`
+    yield `--${mixed}--\r\n`
   }
 
-  private async resolveAttachments() {
-    if (!this.attachments?.length) {
-      return undefined
-    }
-
-    const attachments: ResolvedEmailAttachment[] = []
-    for (const attachment of this.attachments) {
-      if (typeof attachment.content === 'string') {
-        attachments.push({ ...attachment, content: attachment.content })
-        continue
-      }
-
-      if (this.isReadableStream(attachment.content)) {
-        throw new Error(
-          'ReadableStream attachment content requires streaming message generation; use streamMessageChunks(), streamSmtpDataChunks(), or send through a mailer',
-        )
-      }
-
-      if (this.isBlob(attachment.content)) {
-        const blob = attachment.content
-        attachments.push({
-          ...attachment,
-          content: new Uint8Array(await blob.arrayBuffer()),
-          resolvedContentType: blob.type || undefined,
-        })
-        continue
-      }
-
-      attachments.push({
-        ...attachment,
-        content: this.attachmentBytes(attachment.content),
+  private checkLimit(
+    limits: ResolvedMailSizeLimits,
+    limit: keyof ResolvedMailSizeLimits,
+    actual: number,
+    attachmentFilename?: string,
+  ) {
+    if (actual > limits[limit]) {
+      throw new MailSizeLimitError(`${limit} exceeded`, {
+        limit,
+        max: limits[limit],
+        actual,
+        attachmentFilename,
       })
     }
-    return attachments
   }
 
-  private resolveAttachmentsSync() {
-    if (!this.attachments?.length) {
-      return undefined
+  private knownAttachmentSize(attachment: EmailAttachment): number | undefined {
+    const content = attachment.content
+    if (typeof content === 'string') {
+      if ((attachment.encoding || 'base64') !== 'base64')
+        return utf8Size(content)
+      const { length, padding } = base64Size(content)
+      return Math.max(0, Math.floor((length * 3) / 4) - padding)
     }
+    if (this.isReadableStream(content)) return attachment.size
+    if (this.isBlob(content)) return content.size
+    return content.byteLength
+  }
 
-    return this.attachments.map(attachment => {
-      if (typeof attachment.content === 'string') {
-        return { ...attachment, content: attachment.content }
+  private prepare(options?: { limits?: MailSizeLimits }) {
+    const limits = resolveMailSizeLimits(options?.limits)
+    this.validate()
+    this.resolveHeader()
+    this.checkLimit(limits, 'maxAttachments', this.attachments?.length || 0)
+    let total = 0
+    for (const attachment of this.attachments || []) {
+      if (
+        attachment.size !== undefined &&
+        (!Number.isSafeInteger(attachment.size) || attachment.size < 0)
+      ) {
+        throw new Error('Attachment size must be a non-negative safe integer')
       }
-
-      if (this.isReadableStream(attachment.content)) {
-        throw new Error(
-          'ReadableStream attachment content requires streaming message generation; use streamMessageChunks(), streamSmtpDataChunks(), or send through a mailer',
+      // Validate all attachment headers before yielding anything or opening a source.
+      this.attachmentHeader(this.mimeFraming().mixed, attachment)
+      const size = this.knownAttachmentSize(attachment)
+      if (size !== undefined) {
+        this.checkLimit(limits, 'maxAttachmentBytes', size, attachment.filename)
+        total += size
+        this.checkLimit(
+          limits,
+          'maxTotalAttachmentBytes',
+          total,
+          attachment.filename,
         )
       }
+    }
+    return limits
+  }
 
-      if (this.isBlob(attachment.content)) {
-        throw new Error(
-          'Blob attachment content requires async message generation; use getMessageDataAsync(), getEmailDataAsync(), or send through a mailer',
-        )
-      }
+  private *encodeText(text: string): Generator<string> {
+    const encoder = new TransferEncoder('quoted-printable')
+    for (const chunk of textChunks(text)) yield* encoder.push(encode(chunk))
+    yield* encoder.finish()
+  }
 
-      return {
-        ...attachment,
-        content: this.attachmentBytes(attachment.content),
-      }
-    })
+  private *syncAttachmentChunks(
+    attachment: EmailAttachment,
+  ): Generator<string> {
+    const { content } = attachment
+    if (this.isReadableStream(content)) {
+      throw new Error(
+        'ReadableStream attachment content requires streaming message generation; use streamMessageChunks(), streamSmtpDataChunks(), or send through a mailer',
+      )
+    }
+    if (this.isBlob(content)) {
+      throw new Error(
+        'Blob attachment content requires async message generation; use getMessageDataAsync(), getEmailDataAsync(), or send through a mailer',
+      )
+    }
+    const encoding = attachment.encoding || 'base64'
+    if (typeof content === 'string' && encoding === 'base64') {
+      yield* wrappedBase64(content)
+      return
+    }
+    const encoder = new TransferEncoder(encoding)
+    const decoder = new TextDecoder()
+    const chunks =
+      typeof content === 'string'
+        ? textBytes(content)
+        : byteChunks(this.attachmentBytes(content))
+    for (const chunk of chunks) {
+      yield* encoder.push(
+        encoding === 'quoted-printable' && typeof content !== 'string'
+          ? encode(decoder.decode(chunk, { stream: true }))
+          : chunk,
+      )
+    }
+    if (encoding === 'quoted-printable' && typeof content !== 'string')
+      yield* encoder.push(encode(decoder.decode()))
+    yield* encoder.finish()
   }
 
   private attachmentBytes(
@@ -464,14 +731,11 @@ export class Email {
     return typeof Blob !== 'undefined' && content instanceof Blob
   }
 
-  private attachmentPart(
-    boundary: string,
-    attachment: ResolvedEmailAttachment,
-  ) {
+  private attachmentHeader(boundary: string, attachment: EmailAttachment) {
     const mimeType =
       attachment.mimeType ||
       attachment.contentType ||
-      attachment.resolvedContentType ||
+      (this.isBlob(attachment.content) ? attachment.content.type : undefined) ||
       this.getMimeType(attachment.filename)
     const disposition = this.attachmentDisposition(attachment)
     const encoding = attachment.encoding || 'base64'
@@ -524,9 +788,8 @@ export class Email {
     }
     part += `Content-Disposition: ${disposition}; filename="${filename}";\r\n`
     if (international) part += `${extendedParameter('filename')};\r\n`
-    part += `    creation-date="${new Date().toUTCString()}";\r\n`
+    part += `    creation-date="${this.mimeFraming().creationDate}";\r\n`
     part += `Content-Transfer-Encoding: ${encoding}\r\n\r\n`
-    part += `${this.encodedAttachmentContent(attachment, encoding)}\r\n\r\n`
     return part
   }
 
@@ -534,74 +797,6 @@ export class Email {
     return (
       attachment.disposition || (attachment.contentId ? 'inline' : 'attachment')
     )
-  }
-
-  private encodedAttachmentContent(
-    attachment: ResolvedEmailAttachment,
-    encoding: AttachmentEncoding,
-  ) {
-    if (encoding === 'base64') {
-      return typeof attachment.content === 'string'
-        ? this.wrapBase64(attachment.content)
-        : this.bytesToWrappedBase64(attachment.content)
-    }
-
-    const content = this.attachmentTextContent(attachment)
-    if (encoding === 'quoted-printable') {
-      return encodeQuotedPrintable(content)
-    }
-
-    if (/[^\x00-\x7F]/.test(content)) {
-      throw new Error('7bit attachment content must contain ASCII only')
-    }
-    return content.replace(/\r\n|\r|\n/g, '\r\n')
-  }
-
-  private attachmentTextContent(attachment: ResolvedEmailAttachment) {
-    if (typeof attachment.content === 'string') {
-      return attachment.content
-    }
-    return decode(attachment.content)
-  }
-
-  private bytesToWrappedBase64(bytes: Uint8Array) {
-    let result = ''
-    for (let index = 0; index < bytes.length; index += 57) {
-      if (result) {
-        result += '\r\n'
-      }
-      result += this.bytesToBase64(bytes.subarray(index, index + 57))
-    }
-    return result
-  }
-
-  private bytesToBase64(bytes: Uint8Array) {
-    let binary = ''
-    for (let index = 0; index < bytes.length; index += 0x8000) {
-      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
-    }
-    return btoa(binary)
-  }
-
-  private wrapBase64(value: string) {
-    let result = ''
-    let line = ''
-
-    for (const char of value) {
-      if (/\s/.test(char)) {
-        continue
-      }
-      line += char
-      if (line.length === 76) {
-        result += result ? `\r\n${line}` : line
-        line = ''
-      }
-    }
-
-    if (line) {
-      result += result ? `\r\n${line}` : line
-    }
-    return result
   }
 
   /** Returns true if any attachment uses a single-pass `ReadableStream`. */
@@ -617,28 +812,220 @@ export class Email {
    * Computes exact pre-dot-stuffed MIME message size in bytes when all
    * attachments have known sizes, or `undefined` when an unsized stream is used.
    */
-  public estimateMessageSize(_options?: {
+  public estimateMessageSize(options?: {
     limits?: MailSizeLimits
   }): number | undefined {
-    return undefined
+    const limits = this.prepare(options)
+    return this.measureMessage(limits)
+  }
+
+  private measureMessage(limits: ResolvedMailSizeLimits): number | undefined {
+    let total = 0
+    let unknown = false
+    for (const piece of this.messageLayout()) {
+      if (typeof piece === 'string') {
+        total += utf8Size(piece)
+      } else if ('text' in piece) {
+        for (const chunk of this.encodeText(piece.text)) total += chunk.length
+      } else {
+        const attachment = piece.attachment
+        const content = attachment.content
+        const encoding = attachment.encoding || 'base64'
+        if (encoding === 'base64') {
+          const raw = this.knownAttachmentSize(attachment)
+          if (raw === undefined) unknown = true
+          else {
+            const dimensions =
+              typeof content === 'string' ? base64Size(content) : undefined
+            const length = dimensions?.length ?? 4 * Math.ceil(raw / 3)
+            total +=
+              (dimensions?.byteLength ?? length) +
+              Math.max(0, Math.ceil(length / 76) - 1) * 2
+          }
+        } else if (this.isReadableStream(content) || this.isBlob(content)) {
+          unknown = true
+        } else {
+          for (const chunk of this.syncAttachmentChunks(attachment))
+            total += utf8Size(chunk)
+        }
+      }
+      // Even an indeterminate attachment cannot hide an oversized baseline.
+      this.checkLimit(limits, 'maxMessageBytes', total)
+    }
+    return unknown ? undefined : total
   }
 
   /** Streams composed MIME message chunks while enforcing configured size limits. */
   public async *streamMessageChunks(
-    _options?: EmailStreamOptions,
+    options?: EmailStreamOptions,
   ): AsyncGenerator<Uint8Array, EmailStreamResult, void> {
-    const bytes = encode(await this.getMessageDataAsync())
-    yield bytes
-    return { size: bytes.length }
+    checkAbort(options?.signal)
+    const limits = this.prepare(options)
+    this.measureMessage(limits)
+    let totalBytes = 0
+    const running = { total: 0 }
+    for (const piece of this.messageLayout()) {
+      const chunks =
+        typeof piece === 'string'
+          ? textChunks(piece)
+          : 'text' in piece
+            ? this.encodeText(piece.text)
+            : this.streamAttachmentChunks(
+                piece.attachment,
+                limits,
+                running,
+                options?.signal,
+              )
+      for await (const text of chunks) {
+        checkAbort(options?.signal)
+        const chunk = encode(text)
+        totalBytes += chunk.length
+        this.checkLimit(limits, 'maxMessageBytes', totalBytes)
+        yield chunk
+        checkAbort(options?.signal)
+      }
+    }
+    checkAbort(options?.signal)
+    return { size: totalBytes }
   }
 
-  /** Streams dot-stuffed SMTP DATA chunks and final terminator while enforcing configured size limits. */
+  private async *streamAttachmentChunks(
+    attachment: EmailAttachment,
+    limits: ResolvedMailSizeLimits,
+    running: { total: number },
+    signal?: AbortSignal,
+  ): AsyncGenerator<string> {
+    const { content } = attachment
+    const encoding = attachment.encoding || 'base64'
+    if (typeof content === 'string' && encoding === 'base64') {
+      const size = this.knownAttachmentSize(attachment)!
+      this.checkLimit(limits, 'maxAttachmentBytes', size, attachment.filename)
+      running.total += size
+      this.checkLimit(
+        limits,
+        'maxTotalAttachmentBytes',
+        running.total,
+        attachment.filename,
+      )
+      for (const chunk of wrappedBase64(content)) {
+        checkAbort(signal)
+        yield chunk
+      }
+      return
+    }
+    const encoder = new TransferEncoder(encoding)
+    const decoder = new TextDecoder()
+    let attachmentBytes = 0
+    const account = (size: number) => {
+      attachmentBytes += size
+      running.total += size
+      this.checkLimit(
+        limits,
+        'maxAttachmentBytes',
+        attachmentBytes,
+        attachment.filename,
+      )
+      this.checkLimit(
+        limits,
+        'maxTotalAttachmentBytes',
+        running.total,
+        attachment.filename,
+      )
+    }
+    const source =
+      this.isReadableStream(content) || this.isBlob(content)
+        ? this.readAttachment(
+            this.isBlob(content) ? content.stream() : content,
+            signal,
+          )
+        : typeof content === 'string'
+          ? textBytes(content)
+          : byteChunks(this.attachmentBytes(content))
+    for await (const raw of source) {
+      checkAbort(signal)
+      account(raw.length)
+      // Preserve the buffered API's UTF-8 replacement behavior for malformed text.
+      for (const slice of byteChunks(raw)) {
+        const bytes =
+          encoding === 'quoted-printable' && typeof content !== 'string'
+            ? encode(decoder.decode(slice, { stream: true }))
+            : slice
+        for (const chunk of encoder.push(bytes)) {
+          checkAbort(signal)
+          yield chunk
+        }
+      }
+    }
+    checkAbort(signal)
+    if (encoding === 'quoted-printable' && typeof content !== 'string')
+      yield* encoder.push(encode(decoder.decode()))
+    yield* encoder.finish()
+  }
+
+  private async *readAttachment(
+    stream: ReadableStream<Uint8Array>,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Uint8Array> {
+    checkAbort(signal)
+    const reader = stream.getReader()
+    let complete = false
+    let cancellation: Promise<void> | undefined
+    const cancel = () => {
+      // Cancellation also wakes a blocked read when the producer is idle.
+      cancellation ??= reader.cancel(signal?.reason).catch(() => {})
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      checkAbort(signal)
+      while (true) {
+        checkAbort(signal)
+        const result = await reader.read()
+        checkAbort(signal)
+        if (result.done) {
+          complete = true
+          return
+        }
+        if (!(result.value instanceof Uint8Array)) {
+          throw new Error('Attachment stream chunks must be Uint8Array')
+        }
+        // Do not copy or coalesce producer-owned input.
+        yield result.value
+      }
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+      if (!complete) cancel()
+      if (cancellation) await cancellation
+      reader.releaseLock()
+    }
+  }
+
+  /** Streams normalized, dot-stuffed SMTP DATA, terminating only on success. */
   public async *streamSmtpDataChunks(
-    _options?: EmailStreamOptions,
+    options?: EmailStreamOptions,
   ): AsyncGenerator<Uint8Array, EmailStreamResult, void> {
-    const message = await this.getMessageDataAsync()
-    yield encode(Email.toSmtpData(message))
-    return { size: encode(message).length }
+    const iterator = this.streamMessageChunks(options)
+    const encoder = new SmtpDataEncoder()
+    try {
+      while (true) {
+        checkAbort(options?.signal)
+        const result = await iterator.next()
+        checkAbort(options?.signal)
+        if (result.done) {
+          for (const chunk of encoder.finish(result.value.size === 0)) {
+            checkAbort(options?.signal)
+            yield chunk
+          }
+          return result.value
+        }
+        for (const chunk of encoder.push(result.value)) {
+          checkAbort(options?.signal)
+          yield chunk
+          checkAbort(options?.signal)
+        }
+      }
+    } finally {
+      await iterator.return({ size: 0 })
+    }
   }
 
   private isReadableStream(
@@ -650,13 +1037,15 @@ export class Email {
   }
 
   /** Returns SMTP DATA payload with dot-stuffing and final terminator. */
-  public getEmailData(): string {
-    return Email.toSmtpData(this.getMessageData())
+  public getEmailData(options?: { limits?: MailSizeLimits }): string {
+    return Email.toSmtpData(this.getMessageData(options))
   }
 
   /** Returns SMTP DATA payload after resolving async attachment content. */
-  public async getEmailDataAsync(): Promise<string> {
-    return Email.toSmtpData(await this.getMessageDataAsync())
+  public async getEmailDataAsync(options?: {
+    limits?: MailSizeLimits
+  }): Promise<string> {
+    return Email.toSmtpData(await this.getMessageDataAsync(options))
   }
 
   /** Dot-stuffs MIME data and appends the SMTP DATA terminator. */

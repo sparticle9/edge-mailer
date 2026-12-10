@@ -1,5 +1,13 @@
-import { describe, it, expect } from 'vitest'
-import { Email, type EmailOptions, encodeHeader } from '../../src/email'
+import { describe, it, expect, vi } from 'vitest'
+import {
+  Email,
+  type EmailOptions,
+  type EmailAttachment,
+  type EmailStreamResult,
+  encodeHeader,
+} from '../../src/email'
+import { MailSizeLimitError, type MailSizeLimits } from '../../src/limits'
+import { encodeQuotedPrintable } from '../../src/utils'
 import { extract, parse } from 'letterparser'
 
 describe('MIME interoperability', () => {
@@ -1160,5 +1168,621 @@ describe('encodeHeader', () => {
       const result = encodeHeader(input)
       expect(result).toMatch(/^=\?UTF-8\?Q\?.*\?=$/)
     })
+  })
+})
+
+describe('bounded streaming MIME and SMTP DATA', () => {
+  const bytes = (text: string) => new TextEncoder().encode(text)
+  const basic = (attachments: EmailAttachment[] = []) =>
+    new Email({
+      from: { name: '发送者', email: 'sender@example.com' },
+      to: 'recipient@example.com',
+      subject: 'Streaming 世界',
+      text: '.hello\n世界\r\n.trailing space \n' + 'x'.repeat(80),
+      html: '<p>世界 <img src="cid:logo"></p>',
+      attachments,
+    })
+
+  function source(data: Uint8Array, split = 1) {
+    let offset = 0
+    const cancel = vi.fn()
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (offset === data.length) return controller.close()
+          controller.enqueue(data.subarray(offset, offset + split))
+          offset = Math.min(offset + split, data.length)
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    )
+    return { stream, cancel }
+  }
+
+  async function collect(
+    iterator: AsyncGenerator<Uint8Array, EmailStreamResult, void>,
+  ) {
+    const chunks: Uint8Array[] = []
+    let maximumChunk = 0
+    while (true) {
+      const result = await iterator.next()
+      if (result.done) {
+        return {
+          text: Buffer.concat(chunks).toString('utf8'),
+          size: result.value.size,
+          maximumChunk,
+        }
+      }
+      maximumChunk = Math.max(maximumChunk, result.value.length)
+      chunks.push(result.value)
+    }
+  }
+
+  it.each([0, 1, 2, 3, 56, 57, 58, 114, 115, 16416, 16417])(
+    'matches canonical base64 wrapping for %i raw bytes under adversarial splits',
+    async length => {
+      const raw = Uint8Array.from({ length }, (_, i) => i % 256)
+      const encoded =
+        Buffer.from(raw)
+          .toString('base64')
+          .match(/.{1,76}/g)
+          ?.join('\r\n') || ''
+      for (const split of [1, 3, 58, 65536]) {
+        const attachment: EmailAttachment = {
+          filename: 'test.bin',
+          content: raw,
+        }
+        const email = basic([attachment])
+        const expected = email.getMessageData()
+        expect(expected).toContain(
+          'Content-Transfer-Encoding: base64\r\n\r\n' + encoded + '\r\n\r\n',
+        )
+        attachment.content = source(raw, split).stream
+        expect(email.estimateMessageSize()).toBeUndefined()
+        const result = await collect(email.streamMessageChunks())
+        expect(result.text).toBe(expected)
+        expect(result.size).toBe(bytes(expected).length)
+      }
+    },
+  )
+
+  it.each(['base64', '7bit', 'quoted-printable'] as const)(
+    'preserves buffered parity for %s, CID, Unicode headers and arbitrary input splits',
+    async encoding => {
+      const raw = bytes(
+        encoding === '7bit'
+          ? '.start\r\n.line\r.next\nend \t\n' + 'x'.repeat(200)
+          : '.start\r\n世界😀\r.next\nend \t\n' + 'é'.repeat(90),
+      )
+      for (const split of [1, 3, 7, 65536]) {
+        const attachment: EmailAttachment = {
+          filename: '世界.txt',
+          content: raw,
+          encoding,
+          contentId: 'logo',
+        }
+        const email = basic([attachment])
+        const expected = email.getMessageData()
+        if (encoding === 'quoted-printable')
+          expect(expected).toContain(
+            encodeQuotedPrintable(new TextDecoder().decode(raw)),
+          )
+        attachment.content = source(raw, split).stream
+        expect((await collect(email.streamMessageChunks())).text).toBe(expected)
+        attachment.content = source(raw, split).stream
+        const smtp = await collect(email.streamSmtpDataChunks())
+        expect(smtp.text).toBe(Email.toSmtpData(expected))
+        expect(smtp.size).toBe(bytes(expected).length)
+      }
+    },
+  )
+
+  it('matches the reference QP algorithm for controls, invalid UTF-8 and trailing whitespace', async () => {
+    const raw = Uint8Array.from({ length: 512 }, (_, i) => i % 256)
+    const attachment: EmailAttachment = {
+      filename: 'all.txt',
+      encoding: 'quoted-printable',
+      content: raw,
+    }
+    const email = basic([attachment])
+    const expected = encodeQuotedPrintable(new TextDecoder().decode(raw))
+    expect(email.getMessageData()).toContain(expected)
+    attachment.content = source(raw, 1).stream
+    expect((await collect(email.streamMessageChunks())).text).toContain(
+      expected,
+    )
+  })
+
+  it.each(['base64', '7bit', 'quoted-printable'] as const)(
+    'streams Blob and string %s content consistently',
+    async encoding => {
+      const text = '.ASCII\r\n.\ntrailing \t\r' + 'z'.repeat(80)
+      const attachment: EmailAttachment = {
+        filename: 'test.txt',
+        encoding,
+        content:
+          encoding === 'base64'
+            ? '  ' + Buffer.from(text).toString('base64').split('').join(' \n')
+            : text,
+      }
+      const email = basic([attachment])
+      const expected = email.getMessageData()
+      expect((await collect(email.streamMessageChunks())).text).toBe(expected)
+      attachment.content = new Blob([text], { type: 'text/plain' })
+      expect((await collect(email.streamMessageChunks())).text).toBe(expected)
+      expect(await email.getMessageDataAsync()).toBe(expected)
+      expect(await email.getEmailDataAsync()).toBe(Email.toSmtpData(expected))
+    },
+  )
+
+  it('preserves BOMs in string QP and split surrogate pairs in large text', async () => {
+    const text = '\uFEFF' + 'x'.repeat(4094) + '😀\uD800\r\ntrailing '
+    const attachment: EmailAttachment = {
+      filename: 'bom.txt',
+      encoding: 'quoted-printable',
+      content: text,
+    }
+    const email = new Email({
+      from: 'a@example.com',
+      to: 'b@example.com',
+      subject: 'BOM',
+      text,
+      attachments: [attachment],
+    })
+    const expected = encodeQuotedPrintable(text)
+    const result = await collect(email.streamMessageChunks())
+    expect(result.text.split(expected)).toHaveLength(3)
+    expect(result.text).toBe(email.getMessageData())
+    expect(result.size).toBe(email.estimateMessageSize())
+  })
+
+  it('never materializes Blob content and enforces actual Blob stream bytes', async () => {
+    for (const encoding of ['base64', '7bit', 'quoted-printable'] as const) {
+      const blob = new Blob(['known data'])
+      const arrayBuffer = vi
+        .spyOn(blob, 'arrayBuffer')
+        .mockRejectedValue(new Error('must not materialize'))
+      const email = basic([{ filename: 'blob.txt', content: blob, encoding }])
+      await collect(email.streamMessageChunks())
+      expect(arrayBuffer).not.toHaveBeenCalled()
+      const input = source(new Uint8Array(1000), 31)
+      vi.spyOn(blob, 'stream').mockReturnValue(input.stream)
+      await expect(
+        collect(
+          email.streamMessageChunks({ limits: { maxAttachmentBytes: 100 } }),
+        ),
+      ).rejects.toMatchObject({
+        limit: 'maxAttachmentBytes',
+        attachmentFilename: 'blob.txt',
+      })
+      expect(input.cancel).toHaveBeenCalledTimes(1)
+      expect(input.stream.locked).toBe(false)
+    }
+  })
+
+  it('preserves raw ArrayBuffer and offset view parity', async () => {
+    const backing = bytes('xxhello worldyy')
+    const email = basic([
+      { filename: 'buffer.bin', content: backing.buffer.slice(2, -2) },
+      { filename: 'view.bin', content: new DataView(backing.buffer, 2, 11) },
+    ])
+    expect((await collect(email.streamMessageChunks())).text).toBe(
+      email.getMessageData(),
+    )
+  })
+
+  it('matches exact sizing for bytes, strings, Blob, and sized base64 streams', async () => {
+    for (const content of [
+      new Uint8Array(115),
+      new ArrayBuffer(58),
+      new DataView(new ArrayBuffer(60), 1, 57),
+      new Blob([new Uint8Array(115)]),
+      ' YQ== \n',
+      '',
+      source(new Uint8Array(115), 1).stream,
+    ]) {
+      const email = basic([{ filename: 'sized.bin', content, size: 115 }])
+      const estimate = email.estimateMessageSize()
+      expect(estimate).toBeTypeOf('number')
+      expect((await collect(email.streamMessageChunks())).size).toBe(estimate)
+    }
+    for (const encoding of ['7bit', 'quoted-printable'] as const) {
+      for (const content of ['.\r\n.\nend ', bytes('.\r\n.\nend ')]) {
+        const email = basic([{ filename: 'known.txt', encoding, content }])
+        expect((await collect(email.streamMessageChunks())).size).toBe(
+          email.estimateMessageSize(),
+        )
+      }
+      for (const content of [
+        new Blob(['test']),
+        source(bytes('test')).stream,
+      ]) {
+        expect(
+          basic([
+            { filename: 'unknown.txt', encoding, content, size: 4 },
+          ]).estimateMessageSize(),
+        ).toBeUndefined()
+      }
+    }
+  })
+
+  it('retains framing and creation dates across repeated sizing/composition calls', async () => {
+    vi.useFakeTimers()
+    try {
+      const email = basic([
+        { filename: 'file.bin', content: new Uint8Array(58) },
+      ])
+      const estimate = email.estimateMessageSize()
+      const original = email.getMessageData()
+      vi.advanceTimersByTime(5000)
+      expect(email.getMessageData()).toBe(original)
+      const result = await collect(email.streamMessageChunks())
+      expect(result.text).toBe(original)
+      expect(result.size).toBe(estimate)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['', '.', '.\r', '.\n', '.\r\n.', 'a\rb\nc\r\n.d', '世界\n..x\r.\n'])(
+    'dot-stuffs and normalizes arbitrary MIME chunk boundaries: %j',
+    async message => {
+      const raw = bytes(message)
+      for (const split of [1, 2, 3, 100]) {
+        const email = basic()
+        vi.spyOn(email, 'streamMessageChunks').mockImplementation(
+          async function* () {
+            for (let offset = 0; offset < raw.length; offset += split)
+              yield raw.subarray(offset, offset + split)
+            return { size: raw.length }
+          },
+        )
+        const result = await collect(email.streamSmtpDataChunks())
+        expect(result.text).toBe(Email.toSmtpData(message))
+        expect(result.size).toBe(raw.length)
+      }
+    },
+  )
+
+  it.each([0, -1, 1.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    'validates raw stream size hints (%s)',
+    async size => {
+      const email = basic([
+        {
+          filename: 'invalid.bin',
+          content: source(bytes('test')).stream,
+          size,
+        },
+      ])
+      if (size === 0) {
+        expect(email.estimateMessageSize()).toBeTypeOf('number')
+        expect(
+          (await collect(email.streamMessageChunks())).size,
+        ).toBeGreaterThan(0)
+      } else {
+        expect(() => email.estimateMessageSize()).toThrow(
+          'non-negative safe integer',
+        )
+        expect(() => email.getMessageData()).toThrow(
+          'non-negative safe integer',
+        )
+        await expect(collect(email.streamMessageChunks())).rejects.toThrow(
+          'non-negative safe integer',
+        )
+      }
+    },
+  )
+
+  it('applies preflight limits to all buffered, estimated and streaming entry points', async () => {
+    const attachment = { filename: 'test.bin', content: new Uint8Array(101) }
+    const email = basic([attachment])
+    const options = { limits: { maxAttachmentBytes: 100 } }
+    for (const run of [
+      () => email.getMessageData(options),
+      () => email.getEmailData(options),
+      () => email.getMessageDataAsync(options),
+      () => email.getEmailDataAsync(options),
+      () => email.estimateMessageSize(options),
+      () => collect(email.streamMessageChunks(options)),
+      () => collect(email.streamSmtpDataChunks(options)),
+    ]) {
+      await expect(Promise.resolve().then(run)).rejects.toMatchObject({
+        limit: 'maxAttachmentBytes',
+        max: 100,
+        actual: 101,
+        attachmentFilename: 'test.bin',
+      })
+    }
+  })
+
+  it('prechecks known sizes without reading Blob or consuming streams', async () => {
+    for (const content of [
+      new Uint8Array(101),
+      new ArrayBuffer(101),
+      new DataView(new ArrayBuffer(105), 2, 101),
+      new Blob([new Uint8Array(101)]),
+      Buffer.from(new Uint8Array(101)).toString('base64').split('').join(' \n'),
+      source(new Uint8Array(101)).stream,
+    ]) {
+      const email = basic([{ filename: 'large.bin', content, size: 101 }])
+      const iterator = email.streamMessageChunks({
+        limits: { maxAttachmentBytes: 100 },
+      })
+      await expect(iterator.next()).rejects.toMatchObject({
+        limit: 'maxAttachmentBytes',
+        actual: 101,
+      })
+      expect(() =>
+        email.estimateMessageSize({ limits: { maxAttachmentBytes: 100 } }),
+      ).toThrow(MailSizeLimitError)
+      if (content instanceof ReadableStream) expect(content.locked).toBe(false)
+    }
+    for (const encoding of ['7bit', 'quoted-printable'] as const) {
+      expect(() =>
+        basic([
+          { filename: 'utf8.txt', content: '世界', encoding },
+        ]).estimateMessageSize({ limits: { maxAttachmentBytes: 5 } }),
+      ).toThrow(MailSizeLimitError)
+    }
+  })
+
+  it('checks counts, known totals, base64 padding, and the body baseline', async () => {
+    const counted = basic([
+      { filename: 'a', content: '' },
+      { filename: 'b', content: '' },
+    ])
+    expect(() =>
+      counted.getMessageData({ limits: { maxAttachments: 1 } }),
+    ).toThrow(expect.objectContaining({ limit: 'maxAttachments', actual: 2 }))
+    const total = basic([
+      { filename: 'a', content: new Uint8Array(60) },
+      { filename: 'b', content: source(new Uint8Array(60)).stream, size: 60 },
+    ])
+    expect(() =>
+      total.estimateMessageSize({ limits: { maxTotalAttachmentBytes: 100 } }),
+    ).toThrow(
+      expect.objectContaining({
+        limit: 'maxTotalAttachmentBytes',
+        actual: 120,
+      }),
+    )
+    expect(() =>
+      basic([
+        { filename: 'padding', content: ' Y Q = = \n' },
+      ]).estimateMessageSize({ limits: { maxAttachmentBytes: 1 } }),
+    ).not.toThrow()
+    const unknown = basic([
+      { filename: 'unknown', content: source(bytes('test')).stream },
+    ])
+    expect(() =>
+      unknown.estimateMessageSize({ limits: { maxMessageBytes: 10 } }),
+    ).toThrow(expect.objectContaining({ limit: 'maxMessageBytes' }))
+    expect(() =>
+      basic().getMessageData({ limits: { maxMessageBytes: 10 } }),
+    ).toThrow(MailSizeLimitError)
+    const exact = basic([{ filename: 'exact', content: new Uint8Array(1000) }])
+    const size = exact.estimateMessageSize()!
+    expect(
+      exact.getMessageData({ limits: { maxMessageBytes: size } }).length,
+    ).toBeGreaterThan(0)
+    await expect(
+      collect(
+        exact.streamMessageChunks({ limits: { maxMessageBytes: size - 1 } }),
+      ),
+    ).rejects.toMatchObject({ limit: 'maxMessageBytes', actual: size })
+  })
+
+  it('streams 3 MiB in bounded output chunks without materializing a Blob or stream', async () => {
+    const raw = new Uint8Array(3 * 1024 * 1024).fill(87)
+    const { stream, cancel } = source(raw, 65536)
+    const email = basic([{ filename: 'large.bin', content: stream }])
+    const result = await collect(
+      email.streamSmtpDataChunks({
+        limits: {
+          maxAttachmentBytes: 4 * 1024 * 1024,
+          maxTotalAttachmentBytes: 4 * 1024 * 1024,
+          maxMessageBytes: 5 * 1024 * 1024,
+        },
+      }),
+    )
+    expect(result.size).toBeGreaterThan(4 * 1024 * 1024)
+    expect(result.maximumChunk).toBeLessThanOrEqual(22464)
+    expect(result.text.endsWith('\r\n.\r\n')).toBe(true)
+    expect(cancel).not.toHaveBeenCalled()
+    expect(stream.locked).toBe(false)
+  })
+
+  it.each([
+    'maxAttachmentBytes',
+    'maxTotalAttachmentBytes',
+    'maxMessageBytes',
+  ] as const)(
+    'cancels on running %s overflow and never emits a terminator',
+    async limit => {
+      const a = source(
+        new Uint8Array(3 * 1024 * 1024),
+        limit === 'maxMessageBytes' ? 4096 : 65536,
+      )
+      const b = source(new Uint8Array(3 * 1024 * 1024), 65536)
+      const limits: MailSizeLimits =
+        limit === 'maxAttachmentBytes'
+          ? {
+              maxAttachmentBytes: 100000,
+              maxTotalAttachmentBytes: 200000,
+              maxMessageBytes: 400000,
+            }
+          : limit === 'maxTotalAttachmentBytes'
+            ? {
+                maxAttachmentBytes: 4 * 1024 * 1024,
+                maxTotalAttachmentBytes: 5 * 1024 * 1024,
+                maxMessageBytes: 10 * 1024 * 1024,
+              }
+            : {
+                maxAttachmentBytes: 100000,
+                maxTotalAttachmentBytes: 100000,
+                maxMessageBytes: 110000,
+              }
+      const email = basic([
+        { filename: 'a.bin', content: a.stream },
+        { filename: 'b.bin', content: b.stream },
+      ])
+      let output = ''
+      let failure: unknown
+      try {
+        for await (const chunk of email.streamSmtpDataChunks({ limits })) {
+          output = (output + new TextDecoder().decode(chunk)).slice(-100)
+        }
+      } catch (error) {
+        failure = error
+      }
+      expect(failure).toBeInstanceOf(MailSizeLimitError)
+      expect(failure).toMatchObject({ limit })
+      expect(output.endsWith('\r\n.\r\n')).toBe(false)
+      expect(output.endsWith('.\r\n')).toBe(false)
+      expect(
+        limit === 'maxTotalAttachmentBytes' ? b.cancel : a.cancel,
+      ).toHaveBeenCalledTimes(1)
+      expect(a.stream.locked).toBe(false)
+      expect(b.stream.locked).toBe(false)
+    },
+  )
+
+  it('preserves limit failures when the source cancellation itself rejects', async () => {
+    const input = source(new Uint8Array(1000), 31)
+    input.cancel.mockRejectedValue(new Error('cancel failed'))
+    await expect(
+      collect(
+        basic([
+          { filename: 'cancel.bin', content: input.stream },
+        ]).streamSmtpDataChunks({ limits: { maxAttachmentBytes: 100 } }),
+      ),
+    ).rejects.toMatchObject({ limit: 'maxAttachmentBytes' })
+    expect(input.stream.locked).toBe(false)
+  })
+
+  it('rejects a lying stream size hint using actual raw bytes and cancels', async () => {
+    const input = source(new Uint8Array(1000), 31)
+    const email = basic([
+      { filename: 'liar.bin', content: input.stream, size: 10 },
+    ])
+    await expect(
+      collect(
+        email.streamMessageChunks({ limits: { maxAttachmentBytes: 100 } }),
+      ),
+    ).rejects.toMatchObject({
+      limit: 'maxAttachmentBytes',
+      actual: 124,
+      attachmentFilename: 'liar.bin',
+    })
+    expect(input.cancel).toHaveBeenCalledTimes(1)
+    expect(input.stream.locked).toBe(false)
+  })
+
+  it('cancels on mid-stream abort without an SMTP terminator', async () => {
+    const controller = new AbortController()
+    const input = source(new Uint8Array(10000), 57)
+    const iterator = basic([
+      { filename: 'abort.bin', content: input.stream },
+    ]).streamSmtpDataChunks({ signal: controller.signal })
+    const output: Uint8Array[] = []
+    while (input.stream.locked === false) {
+      const result = await iterator.next()
+      if (!result.done) output.push(result.value)
+    }
+    controller.abort()
+    await expect(iterator.next()).rejects.toMatchObject({ name: 'AbortError' })
+    expect(input.cancel).toHaveBeenCalledTimes(1)
+    expect(input.stream.locked).toBe(false)
+    expect(Buffer.concat(output).toString().endsWith('.\r\n')).toBe(false)
+  })
+
+  it('cancels idle reads on abort and releases the lock', async () => {
+    const cancel = vi.fn()
+    const controller = new AbortController()
+    let started!: () => void
+    const reading = new Promise<void>(resolve => {
+      started = resolve
+    })
+    const input = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          started()
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    )
+    const pending = collect(
+      basic([{ filename: 'idle.bin', content: input }]).streamMessageChunks({
+        signal: controller.signal,
+      }),
+    )
+    await reading
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(input.locked).toBe(false)
+  })
+
+  it('cancels on consumer return, invalid stream chunks and non-ASCII 7bit', async () => {
+    for (const smtp of [false, true]) {
+      const input = source(new Uint8Array(10000), 57)
+      const email = basic([{ filename: 'early.bin', content: input.stream }])
+      const iterator = smtp
+        ? email.streamSmtpDataChunks()
+        : email.streamMessageChunks()
+      while (!input.stream.locked) await iterator.next()
+      await iterator.return({ size: 0 })
+      expect(input.cancel).toHaveBeenCalledTimes(1)
+      expect(input.stream.locked).toBe(false)
+    }
+    const bad = source(bytes('é'), 1)
+    await expect(
+      collect(
+        basic([
+          { filename: 'bad.txt', encoding: '7bit', content: bad.stream },
+        ]).streamMessageChunks(),
+      ),
+    ).rejects.toThrow('ASCII only')
+    expect(bad.cancel).toHaveBeenCalledTimes(1)
+    const cancel = vi.fn()
+    const invalid = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          c.enqueue('not bytes' as unknown as Uint8Array)
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    )
+    await expect(
+      collect(
+        basic([
+          { filename: 'invalid.bin', content: invalid },
+        ]).streamMessageChunks(),
+      ),
+    ).rejects.toThrow('Uint8Array')
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('propagates source errors and honors a signal aborted before composition', async () => {
+    const failure = new Error('producer failed')
+    const input = new ReadableStream<Uint8Array>({
+      pull(c) {
+        c.error(failure)
+      },
+    })
+    await expect(
+      collect(
+        basic([{ filename: 'broken', content: input }]).streamSmtpDataChunks(),
+      ),
+    ).rejects.toBe(failure)
+    expect(input.locked).toBe(false)
+    const controller = new AbortController()
+    controller.abort(failure)
+    await expect(
+      collect(basic().streamSmtpDataChunks({ signal: controller.signal })),
+    ).rejects.toBe(failure)
   })
 })
