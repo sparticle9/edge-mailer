@@ -1,5 +1,29 @@
 # edge-mailer
 
+## 0.8.7
+
+- Support `AbortSignal` cancellation across `SmtpConnectionPool` acquisition,
+  queued waiters, in-flight pool connects, and `sendMany()` (`continueOnError`
+  now stops immediately when aborted).
+- Add timeout and abort guards to `STARTTLS` socket upgrades and async `XOAUTH2`
+  token callbacks; skip sending `QUIT` on already-failed or inactive sessions
+  and abort cleanly when `probe()` fails during initialization.
+- Encode SMTP `AUTH` payloads (`PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`) as UTF-8
+  before base64, deduplicate advertised `AUTH` mechanisms, honor caller
+  `authType` preference order, and reject empty recipient envelopes before
+  `MAIL FROM`.
+- Enforce non-empty recipients and case-insensitive singleton MIME headers in
+  `Email`; emit unquoted RFC 2047 UTF-8 display names and `<= 75`-char folded
+  encoded-words; emit RFC 2231 UTF-8 attachment filename parameters.
+- Fold emitted `DKIM-Signature` headers for RFC 5322 line-length safety (verified
+  with independent Web Crypto RSA-SHA256 2048/4096-bit tests) and validate
+  matching iCalendar `DATE` / `DATE-TIME` formats, UTC `DTSTAMP`, real calendar
+  dates, and `end >= start`.
+- Document the steady-state scope and maintenance boundary (_Supported & proven
+  today_, _Yet to be done_, _Out of scope_, and _Maintenance posture_), remove
+  stale Deno Deploy references, and group Dependabot updates monthly with pinned
+  Node 24 / TypeScript 6 ignores.
+
 ## 0.8.6
 
 - Re-export `type { EdgeSocketConnector }` from `.`, `./cloudflare`, and `./deno`
