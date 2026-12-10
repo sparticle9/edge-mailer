@@ -228,6 +228,115 @@ function standardMessage(overrides: Partial<EmailOptions> = {}): EmailOptions {
 }
 
 Deno.test(
+  'DenoMailer rejects custom limits before MAIL FROM and sends a bounded message on the same session',
+  async () => {
+    const server = await startServer()
+    const mailer = await DenoMailer.connect({
+      ...baseConfig(server.port),
+      limits: { maxMessageBytes: 4096, maxAttachmentBytes: 64 },
+    })
+    const message: EmailOptions = {
+      from: 'sender@example.com',
+      to: 'recipient@example.com',
+      subject: 'Bounded DATA',
+      text: 'bounded message\r\n.dot-stuffed line',
+    }
+    try {
+      for (const oversized of [
+        { ...message, text: 'x'.repeat(8192) },
+        {
+          ...message,
+          attachments: [{ filename: 'large.bin', content: new Uint8Array(65) }],
+        },
+      ]) {
+        let failure: unknown
+        try {
+          await mailer.send(oversized)
+        } catch (error) {
+          failure = error
+        }
+        assert(
+          failure instanceof SMTPError,
+          'size rejection is a structured SMTPError',
+        )
+        assertEquals(failure.stage, 'mail')
+        assertEquals(failure.nextAction, 'reduce_message_size')
+      }
+      assertEquals(
+        server.state.mailFrom,
+        [],
+        'oversized messages must never send MAIL FROM',
+      )
+      assertEquals(server.state.messages, [])
+      assert(
+        mailer.isActive(),
+        'preflight size failure leaves session reusable',
+      )
+      const receipt = await mailer.send({
+        ...message,
+        attachments: [
+          { filename: 'bounded.bin', content: new Uint8Array([1, 2, 3]) },
+        ],
+      })
+      assertEquals(server.state.messages.length, 1)
+      assertEquals(
+        receipt.size,
+        new TextEncoder().encode(server.state.messages[0].raw).length,
+      )
+      assert(receipt.size <= 4096, 'sent MIME message stays within the limit')
+      assertEquals(Number(server.state.mailFrom[0].args.SIZE), receipt.size)
+    } finally {
+      await mailer.close()
+      await server.close()
+    }
+  },
+)
+
+Deno.test(
+  'DenoMailer sends an unsized stream without SIZE and returns its exact size',
+  async () => {
+    const server = await startServer()
+    const mailer = await DenoMailer.connect({
+      ...baseConfig(server.port),
+      limits: { maxMessageBytes: 4096 },
+    })
+    try {
+      const receipt = await mailer.send({
+        from: 'sender@example.com',
+        to: 'recipient@example.com',
+        subject: 'Unsized DATA',
+        text: 'streamed attachment',
+        attachments: [
+          {
+            filename: 'stream.bin',
+            content: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array([1, 2]))
+                controller.enqueue(new Uint8Array([3, 4]))
+                controller.close()
+              },
+            }),
+          },
+        ],
+      })
+      assertEquals(server.state.mailFrom[0].args.SIZE, undefined)
+      assertEquals(server.state.messages.length, 1)
+      assert(
+        server.state.messages[0].raw.includes('AQIDBA=='),
+        'all attachment chunks are encoded',
+      )
+      assertEquals(
+        receipt.size,
+        new TextEncoder().encode(server.state.messages[0].raw).length,
+      )
+    } finally {
+      await mailer.close()
+      await server.close()
+    }
+  },
+)
+
+Deno.test(
   'DenoMailer sends QUIT only after a successful capability probe',
   async () => {
     const commands: string[] = []

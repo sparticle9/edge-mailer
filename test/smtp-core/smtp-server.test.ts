@@ -283,6 +283,95 @@ afterEach(async () => {
 })
 
 describe('SmtpMailer functional SMTP server integration', () => {
+  it('rejects custom limits before MAIL FROM and reuses the session for a bounded send', async () => {
+    const server = await startServer({
+      disabledCommands: ['STARTTLS'],
+      allowInsecureAuth: true,
+    })
+    const mailer = await FunctionalMailer.connect({
+      ...baseConfig(server.port),
+      limits: { maxMessageBytes: 4096, maxAttachmentBytes: 64 },
+    })
+    const message = {
+      from: 'sender@example.com',
+      to: 'recipient@example.com',
+      subject: 'Bounded DATA',
+      text: 'bounded message\r\n.dot-stuffed line',
+    }
+    try {
+      await expect(
+        mailer.send({ ...message, text: 'x'.repeat(8192) }),
+      ).rejects.toMatchObject({
+        stage: 'mail',
+        reason: 'data_rejected',
+        nextAction: 'reduce_message_size',
+      })
+      await expect(
+        mailer.send({
+          ...message,
+          attachments: [
+            { filename: 'too-large.bin', content: new Uint8Array(65) },
+          ],
+        }),
+      ).rejects.toMatchObject({
+        stage: 'mail',
+        nextAction: 'reduce_message_size',
+      })
+      expect(server.state.mailFrom).toEqual([])
+      expect(server.state.messages).toEqual([])
+      expect(mailer.isActive()).toBe(true)
+      const receipt = await mailer.send({
+        ...message,
+        attachments: [
+          { filename: 'bounded.bin', content: new Uint8Array([1, 2, 3]) },
+        ],
+      })
+      expect(server.state.messages).toHaveLength(1)
+      expect(receipt.size).toBe(Buffer.byteLength(server.state.messages[0].raw))
+      expect(receipt.size).toBeLessThanOrEqual(4096)
+      expect(Number(server.state.mailFrom[0].args.SIZE)).toBe(receipt.size)
+    } finally {
+      await mailer.close()
+    }
+  })
+
+  it('sends an unsized stream without SIZE and reports its exact final message size', async () => {
+    const server = await startServer({
+      disabledCommands: ['STARTTLS'],
+      allowInsecureAuth: true,
+    })
+    const mailer = await FunctionalMailer.connect({
+      ...baseConfig(server.port),
+      limits: { maxMessageBytes: 4096 },
+    })
+    try {
+      const receipt = await mailer.send({
+        from: 'sender@example.com',
+        to: 'recipient@example.com',
+        subject: 'Unsized DATA',
+        text: 'streamed attachment',
+        attachments: [
+          {
+            filename: 'stream.bin',
+            content: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array([1, 2]))
+                controller.enqueue(new Uint8Array([3, 4]))
+                controller.close()
+              },
+            }),
+          },
+        ],
+      })
+      expect(server.state.mailFrom[0].args.SIZE).toBeUndefined()
+      expect(server.state.messages).toHaveLength(1)
+      expect(server.state.messages[0].raw).toContain('AQIDBA==')
+      expect(receipt.size).toBe(Buffer.byteLength(server.state.messages[0].raw))
+    } finally {
+      await mailer.close()
+    }
+  })
+
   it.each(['plain', 'login'] as const)(
     'authenticates UTF-8 credentials with real %s AUTH',
     async method => {

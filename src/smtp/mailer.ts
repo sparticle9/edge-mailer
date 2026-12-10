@@ -21,7 +21,12 @@ import {
   type MailRetryHint,
 } from '../observation.ts'
 import type { EdgeSocket, EdgeSocketConnector } from '../runtime/socket.ts'
-import type { MailSizeLimits } from '../limits.ts'
+import {
+  MailSizeLimitError,
+  resolveMailSizeLimits,
+  type MailSizeLimits,
+  type ResolvedMailSizeLimits,
+} from '../limits.ts'
 import { assertHeaderValue, assertMailbox } from '../validation.ts'
 
 /** SMTP authentication mechanisms supported by the shared SMTP client. */
@@ -478,8 +483,9 @@ export type SmtpPoolOptions = {
 
 type PreparedEmail = {
   email: Email
-  data: string
-  size: number
+  data?: string
+  size: number | undefined
+  limits: MailSizeLimits
 }
 
 type SmtpTransaction = {
@@ -500,6 +506,7 @@ export class SmtpMailer {
 
   private readonly socketTimeoutMs: number
   private readonly responseTimeoutMs: number
+  private readonly limits: ResolvedMailSizeLimits
 
   private socket?: EdgeSocket
   private reader!: ReadableStreamDefaultReader<Uint8Array>
@@ -570,6 +577,7 @@ export class SmtpMailer {
         throw new Error('SMTP timeouts must be positive finite numbers')
       }
     }
+    this.limits = resolveMailSizeLimits(options.limits)
     this.runtimeName = runtimeName
     this.port = options.port
     this.host = options.host
@@ -931,11 +939,13 @@ export class SmtpMailer {
 
       const dataStartedAt = Date.now()
       let response: string
+      let actualSize: number
       try {
         this.throwIfAborted(signal, 'data')
         await this.data()
-        this.throwIfAborted(signal, 'body')
-        response = await this.body(prepared)
+        const result = await this.body(prepared, signal)
+        response = result.response
+        actualSize = result.size
       } catch (error) {
         this.emitStageObservation(
           'smtp.data.completed',
@@ -969,6 +979,7 @@ export class SmtpMailer {
         response,
         attemptId,
         durationSince(sendStartedAt),
+        actualSize,
       )
       this.emitStageObservation(
         'mail.send.completed',
@@ -1032,16 +1043,86 @@ export class SmtpMailer {
   }
 
   private async prepareEmail(email: Email): Promise<PreparedEmail> {
-    const message = await email.getMessageDataAsync()
-    const messageData = this.dkim
-      ? await signDkimMessage(message, this.dkim)
-      : message
-    const data = Email.toSmtpData(messageData)
-    return {
-      email,
-      data,
-      size: encode(messageData).length,
+    const effectiveMaxMessageBytes = this.maxMessageSize
+      ? Math.min(this.limits.maxMessageBytes, this.maxMessageSize)
+      : this.limits.maxMessageBytes
+    const effectiveLimits: MailSizeLimits = {
+      ...this.limits,
+      maxMessageBytes: effectiveMaxMessageBytes,
+      maxTotalAttachmentBytes: Math.min(
+        this.limits.maxTotalAttachmentBytes,
+        effectiveMaxMessageBytes,
+      ),
+      maxAttachmentBytes: Math.min(
+        this.limits.maxAttachmentBytes,
+        effectiveMaxMessageBytes,
+      ),
     }
+    if (this.dkim && email.hasStreamAttachment()) {
+      throw new SMTPError(
+        'Local DKIM signing does not support ReadableStream attachments; use provider-managed DKIM or pass bounded Blob/Uint8Array content',
+        {
+          stage: 'mail',
+          reason: 'data_rejected',
+          retryHint: 'do_not_retry',
+          nextAction: 'check_message',
+        },
+      )
+    }
+    try {
+      const estimatedSize = email.estimateMessageSize({
+        limits: effectiveLimits,
+      })
+      if (
+        (estimatedSize !== undefined &&
+          estimatedSize > effectiveMaxMessageBytes) ||
+        (email.envelope?.size !== undefined &&
+          email.envelope.size > effectiveMaxMessageBytes)
+      ) {
+        throw this.messageSizeError(
+          'Message exceeds allowed size limit',
+          'mail',
+        )
+      }
+      if (!this.dkim) {
+        return { email, size: estimatedSize, limits: effectiveLimits }
+      }
+      const message = await email.getMessageDataAsync()
+      const messageData = await signDkimMessage(message, this.dkim)
+      const signedSize = encode(messageData).length
+      if (signedSize > effectiveMaxMessageBytes) {
+        throw this.messageSizeError(
+          'Message exceeds allowed size limit',
+          'mail',
+        )
+      }
+      return {
+        email,
+        data: Email.toSmtpData(messageData),
+        size: signedSize,
+        limits: effectiveLimits,
+      }
+    } catch (error) {
+      if (error instanceof MailSizeLimitError) {
+        throw this.messageSizeError(error.message, 'mail', error)
+      }
+      throw error
+    }
+  }
+
+  private messageSizeError(
+    message: string,
+    stage: 'mail' | 'body',
+    cause?: MailSizeLimitError,
+  ) {
+    return new SMTPError(message, {
+      stage,
+      command: stage === 'body' ? '<message body>' : undefined,
+      reason: 'data_rejected',
+      retryHint: 'do_not_retry',
+      nextAction: 'reduce_message_size',
+      cause,
+    })
   }
 
   private async readTimeout(
@@ -1151,7 +1232,38 @@ export class SmtpMailer {
     if (this.logger.isEnabled(LogLevel.DEBUG)) {
       this.logger.debug('Write to socket:\n' + redactSmtpCommand(debugData))
     }
-    await this.writer.write(encode(data))
+    await this.writeChunk(encode(data), this.signal, 'send')
+  }
+
+  private async writeChunk(
+    chunk: Uint8Array,
+    signal?: AbortSignal,
+    stage: SMTPStage = 'body',
+  ) {
+    const effectiveSignal = signal || this.signal
+    this.throwIfAborted(effectiveSignal, stage)
+    const timeoutError = new SMTPError('Socket write timeout!', {
+      stage,
+      command: stage === 'body' ? '<message body>' : undefined,
+    })
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    try {
+      await this.withAbort(
+        Promise.race([
+          this.writer.write(chunk),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => {
+              void this.abortConnection(timeoutError)
+              reject(timeoutError)
+            }, this.socketTimeoutMs)
+          }),
+        ]),
+        effectiveSignal,
+        stage,
+      )
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+    }
   }
 
   private async openSocket() {
@@ -1902,8 +2014,46 @@ export class SmtpMailer {
     return transaction
   }
 
-  private async body(prepared: PreparedEmail) {
-    await this.write(prepared.data, '<message body>')
+  private async body(prepared: PreparedEmail, signal?: AbortSignal) {
+    const stream =
+      prepared.data === undefined
+        ? prepared.email.streamSmtpDataChunks({
+            limits: prepared.limits,
+            signal,
+          })
+        : undefined
+    let actualSize = prepared.size
+    try {
+      this.throwIfAborted(signal, 'body')
+      if (stream) {
+        while (true) {
+          const step = await this.withAbort(stream.next(), signal, 'body')
+          if (step.done) {
+            actualSize = step.value.size
+            break
+          }
+          await this.writeChunk(step.value, signal, 'body')
+        }
+      } else {
+        await this.writeChunk(encode(prepared.data!), signal, 'body')
+      }
+    } catch (error) {
+      const bodyError =
+        error instanceof MailSizeLimitError
+          ? this.messageSizeError(error.message, 'body', error)
+          : error
+      // Never send RSET while the peer is still interpreting DATA. Close first,
+      // even if an attachment source is stuck and its generator cannot return.
+      await this.abortConnection(bodyError)
+      if (stream) {
+        await this.withAbort(
+          stream.return({ size: 0 }).catch(() => undefined),
+          signal,
+          'body',
+        ).catch(() => undefined)
+      }
+      throw bodyError
+    }
     const response = await this.readTimeout('body', '<message body>')
     if (!response.startsWith('2')) {
       throw new SMTPError('Failed send email body: ' + response, {
@@ -1912,7 +2062,7 @@ export class SmtpMailer {
         response,
       })
     }
-    return response
+    return { response, size: actualSize! }
   }
 
   private createReceipt(
@@ -1921,6 +2071,7 @@ export class SmtpMailer {
     response: string,
     attemptId: string,
     durationMs: number,
+    size: number,
   ): SmtpSendReceipt {
     const receipt: SmtpSendReceipt = {
       attemptId,
@@ -1937,7 +2088,7 @@ export class SmtpMailer {
       responseCode: this.responseCode(response),
       enhancedStatusCode: this.enhancedStatusCode(response),
       tlsMode: this.tlsMode,
-      size: prepared.size,
+      size,
       durationMs,
       toJSON: smtpSendReceiptToJson,
     }
@@ -2046,16 +2197,9 @@ export class SmtpMailer {
     const parameters: string[] = []
     const envelope = email.envelope
 
-    if (this.maxMessageSize && prepared.size > this.maxMessageSize) {
-      throw new SMTPError('Message exceeds advertised SIZE limit', {
-        stage: 'mail',
-        retryHint: 'do_not_retry',
-        nextAction: 'reduce_message_size',
-      })
-    }
-
-    if (this.supportsSize) {
-      parameters.push(`SIZE=${envelope?.size ?? prepared.size}`)
+    const size = envelope?.size ?? prepared.size
+    if (this.supportsSize && size !== undefined) {
+      parameters.push(`SIZE=${size}`)
     }
 
     const body = envelope?.body?.toUpperCase() as SmtpBodyType | undefined
@@ -2221,7 +2365,12 @@ export class SmtpMailer {
     if (!signal) {
       return promise
     }
-    this.throwIfAborted(signal, stage)
+    if (signal.aborted) {
+      // The operation may have synchronously aborted while creating its promise.
+      // Observe a later rejection even though the abort wins this race.
+      promise.catch(() => undefined)
+      this.throwIfAborted(signal, stage)
+    }
     return await new Promise<T>((resolve, reject) => {
       const onAbort = () => {
         const error = this.abortError(signal.reason, stage)

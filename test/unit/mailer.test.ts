@@ -3,6 +3,8 @@ import { SMTPError, EdgeMailer } from '../../src/mailer'
 import { connect } from 'cloudflare:sockets'
 import { LogLevel } from '../../src/logger'
 import type { MailObservationEvent } from '../../src/observation'
+import { Email } from '../../src/email'
+import { MailSizeLimitError, resolveMailSizeLimits } from '../../src/limits'
 
 vi.mock('cloudflare:sockets', () => ({
   connect: vi.fn(),
@@ -66,6 +68,409 @@ describe('EdgeMailer', () => {
 
     // Setup connect mock
     ;(connect as any).mockReturnValue(mockSocket)
+  })
+
+  describe('bounded streaming DATA', () => {
+    const config = {
+      host: 'smtp.example.com',
+      port: 587,
+      startTls: false,
+      logLevel: LogLevel.NONE,
+      socketTimeoutMs: 50,
+      responseTimeoutMs: 50,
+    }
+    const message = {
+      from: 'sender@example.com',
+      to: 'recipient@example.com',
+      subject: 'bounded',
+      text: 'hello',
+    }
+    const reply = (value: string) => ({
+      value: new TextEncoder().encode(value + '\r\n'),
+    })
+    const greet = (size = 4096) => {
+      mockReader.read
+        .mockResolvedValueOnce(reply('220 ready'))
+        .mockResolvedValueOnce(reply(`250-localhost\r\n250 SIZE ${size}`))
+    }
+    const acceptData = () => {
+      for (const line of [
+        '250 sender',
+        '250 recipient',
+        '354 data',
+        '250 queued',
+        '221 bye',
+      ]) {
+        mockReader.read.mockResolvedValueOnce(reply(line))
+      }
+    }
+    afterEach(() => vi.restoreAllMocks())
+
+    it.each([
+      { maxMessageBytes: 0 },
+      { maxAttachmentBytes: -1 },
+      { maxTotalAttachmentBytes: Infinity },
+      { maxAttachments: 0 },
+      { maxAttachmentBytes: 20, maxTotalAttachmentBytes: 10 },
+      { maxTotalAttachmentBytes: 20, maxMessageBytes: 10 },
+    ])('rejects invalid limits before opening a socket: %j', async limits => {
+      await expect(EdgeMailer.connect({ ...config, limits })).rejects.toThrow()
+      expect(connect).not.toHaveBeenCalled()
+    })
+
+    it.each([128, undefined])(
+      'writes ordered DATA chunks and records the final size (estimate %s)',
+      async estimate => {
+        greet()
+        acceptData()
+        vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(
+          estimate,
+        )
+        const chunks = ['Subject: bounded\r\n\r\n', 'hello\r\n', '.\r\n']
+        const compose = vi.spyOn(Email.prototype, 'getMessageDataAsync')
+        const stream = vi
+          .spyOn(Email.prototype, 'streamSmtpDataChunks')
+          .mockImplementation(async function* () {
+            for (const chunk of chunks) yield new TextEncoder().encode(chunk)
+            return { size: 123 }
+          })
+        const events: MailObservationEvent[] = []
+        const mailer = await EdgeMailer.connect({
+          ...config,
+          observation: { onEvent: event => events.push(event) },
+        })
+        const receipt = await mailer.send(message)
+        await mailer.close()
+        expect(receipt.size).toBe(123)
+        expect(compose).not.toHaveBeenCalled()
+        const lines = writtenLines()
+        expect(lines.slice(lines.indexOf('DATA\r\n') + 1, -1)).toEqual(chunks)
+        const mail = lines.find(line => line.startsWith('MAIL FROM'))!
+        if (estimate === undefined) expect(mail).not.toContain('SIZE=')
+        else expect(mail).toContain(`SIZE=${estimate}`)
+        expect(stream).toHaveBeenCalledWith({
+          limits: {
+            ...resolveMailSizeLimits(),
+            maxMessageBytes: 4096,
+            maxAttachmentBytes: 4096,
+            maxTotalAttachmentBytes: 4096,
+          },
+          signal: undefined,
+        })
+        expect(
+          events.find(event => event.type === 'mail.compose.completed')
+            ?.messageSize,
+        ).toBe(estimate)
+        expect(events.map(event => event.type).slice(3)).toEqual([
+          'mail.send.started',
+          'mail.compose.completed',
+          'smtp.envelope.completed',
+          'smtp.data.completed',
+          'mail.send.completed',
+        ])
+      },
+    )
+
+    it.each(['estimate', 'limit error', 'envelope'] as const)(
+      'rejects oversized %s before MAIL FROM and keeps the session reusable',
+      async mode => {
+        greet()
+        mockReader.read.mockResolvedValueOnce(reply('250 reset'))
+        acceptData()
+        const estimate = vi
+          .spyOn(Email.prototype, 'estimateMessageSize')
+          .mockReturnValue(128)
+        const cause = new MailSizeLimitError('attachment too large', {
+          limit: 'maxAttachmentBytes',
+          max: 100,
+          actual: 101,
+        })
+        if (mode === 'estimate') estimate.mockReturnValueOnce(4097)
+        if (mode === 'limit error')
+          estimate.mockImplementationOnce(() => {
+            throw cause
+          })
+        const mailer = await EdgeMailer.connect(config)
+        await expect(
+          mailer.send({
+            ...message,
+            ...(mode === 'envelope' ? { envelope: { size: 4097 } } : {}),
+          }),
+        ).rejects.toMatchObject({
+          stage: 'mail',
+          reason: 'data_rejected',
+          retryHint: 'do_not_retry',
+          nextAction: 'reduce_message_size',
+          ...(mode === 'limit error' ? { cause } : {}),
+        })
+        expect(writtenLines().some(line => line.startsWith('MAIL FROM'))).toBe(
+          false,
+        )
+        expect(writtenLines()).toContain('RSET\r\n')
+        expect(mailer.isActive()).toBe(true)
+        await mailer.send(message)
+        await mailer.close()
+      },
+    )
+
+    it('enforces the caller limit on explicit envelope size even without server SIZE support', async () => {
+      mockReader.read
+        .mockResolvedValueOnce(reply('220 ready'))
+        .mockResolvedValueOnce(reply('250 HELP'))
+        .mockResolvedValueOnce(reply('250 reset'))
+        .mockResolvedValueOnce(reply('221 bye'))
+      vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(
+        undefined,
+      )
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        limits: { maxMessageBytes: 1000 },
+      })
+      await expect(
+        mailer.send({ ...message, envelope: { size: 1001 } }),
+      ).rejects.toMatchObject({
+        stage: 'mail',
+        nextAction: 'reduce_message_size',
+      })
+      expect(writtenLines().some(line => line.startsWith('MAIL FROM'))).toBe(
+        false,
+      )
+      await mailer.close()
+    })
+
+    it.each(['limit', 'source', 'abort', 'write timeout'] as const)(
+      'aborts incomplete DATA on %s without terminator or RSET',
+      async mode => {
+        greet()
+        acceptData()
+        vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(
+          undefined,
+        )
+        const controller = new AbortController()
+        const cause =
+          mode === 'limit'
+            ? new MailSizeLimitError('stream overflow', {
+                limit: 'maxMessageBytes',
+                max: 4096,
+                actual: 4097,
+              })
+            : new Error('source failed')
+        const cleanup = vi.fn()
+        vi.spyOn(Email.prototype, 'streamSmtpDataChunks').mockImplementation(
+          async function* () {
+            try {
+              yield new TextEncoder().encode('partial body\r\n')
+              if (mode === 'abort') controller.abort('stop DATA')
+              else if (mode !== 'write timeout') throw cause
+              yield new TextEncoder().encode('.\r\n')
+              return { size: 100 }
+            } finally {
+              cleanup()
+            }
+          },
+        )
+        if (mode === 'write timeout') {
+          mockWriter.write.mockImplementation((chunk: Uint8Array) =>
+            decodeWrite(chunk) === 'partial body\r\n'
+              ? new Promise(() => {})
+              : Promise.resolve(),
+          )
+        }
+        const mailer = await EdgeMailer.connect(config)
+        const result = mailer.send(message, { signal: controller.signal })
+        if (mode === 'limit')
+          await expect(result).rejects.toMatchObject({
+            name: 'SMTPError',
+            stage: 'body',
+            command: '<message body>',
+            reason: 'data_rejected',
+            retryHint: 'do_not_retry',
+            nextAction: 'reduce_message_size',
+            cause,
+          })
+        else if (mode === 'abort')
+          await expect(result).rejects.toMatchObject({ reason: 'aborted' })
+        else if (mode === 'write timeout')
+          await expect(result).rejects.toMatchObject({
+            stage: 'body',
+            message: 'Socket write timeout!',
+          })
+        else await expect(result).rejects.toBe(cause)
+        await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce())
+        expect(mockSocket.close).toHaveBeenCalled()
+        expect(mailer.isActive()).toBe(false)
+        expect(writtenLines()).toContain('partial body\r\n')
+        expect(writtenLines()).not.toContain('.\r\n')
+        expect(writtenLines()).not.toContain('RSET\r\n')
+        await mailer.close()
+        expect(writtenLines()).not.toContain('QUIT\r\n')
+      },
+    )
+
+    it.each(['pending write', 'pending source', 'synchronous abort'] as const)(
+      'does not hang or reset DATA when aborted during %s',
+      async mode => {
+        greet()
+        acceptData()
+        vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(
+          undefined,
+        )
+        const controller = new AbortController()
+        let release!: () => void
+        const blocked = new Promise<void>(resolve => {
+          release = resolve
+        })
+        const cleanup = vi.fn()
+        vi.spyOn(Email.prototype, 'streamSmtpDataChunks').mockImplementation(
+          async function* () {
+            try {
+              yield new TextEncoder().encode('partial body\r\n')
+              if (mode === 'pending source') {
+                queueMicrotask(() => controller.abort())
+                await blocked
+              } else if (mode === 'synchronous abort') {
+                controller.abort()
+                throw new Error('source rejected after abort')
+              }
+              yield new TextEncoder().encode('.\r\n')
+              return { size: 100 }
+            } finally {
+              cleanup()
+            }
+          },
+        )
+        if (mode === 'pending write') {
+          mockWriter.write.mockImplementation((chunk: Uint8Array) => {
+            if (decodeWrite(chunk) !== 'partial body\r\n')
+              return Promise.resolve()
+            queueMicrotask(() => controller.abort())
+            return blocked
+          })
+        }
+        const mailer = await EdgeMailer.connect(config)
+        try {
+          await expect(
+            mailer.send(message, { signal: controller.signal }),
+          ).rejects.toMatchObject({ reason: 'aborted' })
+          expect(mockSocket.close).toHaveBeenCalled()
+          expect(mailer.isActive()).toBe(false)
+          expect(writtenLines()).not.toContain('.\r\n')
+          expect(writtenLines()).not.toContain('RSET\r\n')
+        } finally {
+          release()
+          await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce())
+          await mailer.close()
+        }
+      },
+    )
+
+    it('applies write timeouts to signed DKIM DATA too', async () => {
+      greet()
+      acceptData()
+      vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(128)
+      mockWriter.write.mockImplementation((chunk: Uint8Array) =>
+        decodeWrite(chunk).startsWith('DKIM-Signature:')
+          ? new Promise(() => {})
+          : Promise.resolve(),
+      )
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        dkim: {
+          domainName: 'example.com',
+          keySelector: 'test',
+          privateKey: await generateDkimPrivateKey(),
+        },
+      })
+      await expect(mailer.send(message)).rejects.toMatchObject({
+        stage: 'body',
+        message: 'Socket write timeout!',
+      })
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(mailer.isActive()).toBe(false)
+      expect(writtenLines()).not.toContain('RSET\r\n')
+      await mailer.close()
+    })
+
+    it('times out stalled SMTP command writes without attempting RSET', async () => {
+      greet()
+      acceptData()
+      vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(128)
+      mockWriter.write.mockImplementation((chunk: Uint8Array) =>
+        decodeWrite(chunk).startsWith('MAIL FROM')
+          ? new Promise(() => {})
+          : Promise.resolve(),
+      )
+      const mailer = await EdgeMailer.connect(config)
+      await expect(mailer.send(message)).rejects.toMatchObject({
+        message: 'Socket write timeout!',
+      })
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(writtenLines()).not.toContain('RSET\r\n')
+      await mailer.close()
+    })
+
+    it('rejects local DKIM with stream attachments before MAIL FROM', async () => {
+      greet()
+      mockReader.read
+        .mockResolvedValueOnce(reply('250 reset'))
+        .mockResolvedValueOnce(reply('221 bye'))
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        dkim: {
+          domainName: 'example.com',
+          keySelector: 'test',
+          privateKey: await generateDkimPrivateKey(),
+        },
+      })
+      await expect(
+        mailer.send({
+          ...message,
+          attachments: [
+            {
+              filename: 'stream.bin',
+              content: new ReadableStream<Uint8Array>(),
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({
+        stage: 'mail',
+        reason: 'data_rejected',
+        nextAction: 'check_message',
+        message: expect.stringContaining(
+          'Local DKIM signing does not support ReadableStream',
+        ),
+      })
+      expect(writtenLines().some(line => line.startsWith('MAIL FROM'))).toBe(
+        false,
+      )
+      expect(mailer.isActive()).toBe(true)
+      await mailer.close()
+    })
+
+    it('checks the signed DKIM size before MAIL FROM', async () => {
+      greet()
+      mockReader.read
+        .mockResolvedValueOnce(reply('250 reset'))
+        .mockResolvedValueOnce(reply('221 bye'))
+      vi.spyOn(Email.prototype, 'estimateMessageSize').mockReturnValue(1)
+      const mailer = await EdgeMailer.connect({
+        ...config,
+        limits: { maxMessageBytes: 300 },
+        dkim: {
+          domainName: 'example.com',
+          keySelector: 'test',
+          privateKey: await generateDkimPrivateKey(),
+        },
+      })
+      await expect(mailer.send(message)).rejects.toMatchObject({
+        stage: 'mail',
+        nextAction: 'reduce_message_size',
+      })
+      expect(writtenLines().some(line => line.startsWith('MAIL FROM'))).toBe(
+        false,
+      )
+      await mailer.close()
+    })
   })
 
   describe('hardening regressions', () => {
