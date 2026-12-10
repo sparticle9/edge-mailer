@@ -19,21 +19,92 @@ Cloudflare Workers and Deno.
 - Prefer port `587`, `startTls: true`, and `tlsPolicy: 'require-starttls'`.
 - Use port `465`, `secure: true`, and `tlsPolicy: 'require-tls'` for implicit
   TLS providers.
-- Pass an `AbortSignal` from request, queue, cron, or agent cancellation paths.
+- Pass an `AbortSignal` from request, queue, cron, or agent cancellation paths;
+  use `pool.send(email, { signal })` to cancel pool acquisition and sending.
 - Use `probe(config)` before onboarding a new SMTP provider.
 - Use structured `SMTPError.reason`, `retryHint`, and `nextAction` instead of
   parsing error strings. Reconcile `delivery_unknown` before retrying.
 - Keep sample tokens on the server; HTTP samples deny requests when no token is configured.
 
-## Boundaries
+## Scope & maintenance boundary
 
-- Do not implement OAuth consent, refresh-token storage, provider HTTP SDK
-  wrappers, inbound parsing, webhooks, bounce normalization, open/click tracking,
-  or inbox-placement analytics inside the OSS core.
+### Supported & proven today
+
+- Zero third-party runtime dependencies; direct SMTP from Workers
+  (`edge-mailer` / `edge-mailer/cloudflare`) and Deno CLI / self-hosted Deno
+  (`edge-mailer/deno` / `jsr:@sparticle9/edge-mailer/deno`).
+- Implicit TLS (`465`), STARTTLS (`587` / `2525`), and required TLS by default
+  for authenticated connections.
+- `PLAIN`, `LOGIN`, `CRAM-MD5`, token-only `XOAUTH2`, UTF-8 credentials,
+  and caller-ordered `authType` preferences.
+- Capability-aware `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`,
+  `REQUIRETLS`, `DSN`, and no-send `probe()`.
+- Single sends, `connect` sessions, `sendBatch` / `sendMany` with `RSET`
+  recovery, bounded `createPool` connections, and `AbortSignal` cancellation
+  across connect, pool acquisition, STARTTLS upgrade, token callbacks, and sends.
+- Multipart text/HTML, custom headers, CC/BCC, Reply-To, outbound threading,
+  RFC 2047 UTF-8 display names/subjects, RFC 2231 UTF-8 attachment filenames,
+  raw byte / `Blob` / inline CID attachments, UTF-8 `.ics`
+  (`REQUEST` / `CANCEL` / `PUBLISH`), and folded RSA-SHA256 DKIM.
+- Structured receipts/errors (including `delivery_unknown`) and redacted
+  observation hooks.
+
+Production-proven in real Worker SMTP workloads; backed by automated Workers,
+real local SMTP/TCP, D1 starter, package-archive, and Deno test suites. Qualify
+each relay using `probe()` and the repository's smoke scripts
+(`pnpm run test:smoke:cloudflare`, `pnpm run test:smoke:deno`, or
+`pnpm run test:smoke:smtp`). SMTP acceptance does not guarantee inbox placement.
+
+### Yet to be done — known limits, not actively scheduled
+
+- Streaming SMTP `DATA` composition is not implemented: MIME and base64
+  attachments are composed in memory, not streamed from `ReadableStream`.
+  Multi-megabyte PDFs/exports from object storage such as R2 can pressure
+  Workers' 128 MB isolate memory limit. Keep attachments small; use signed
+  download links for large files.
+- iCalendar supports UTC `YYYYMMDDTHHMMSSZ` and all-day `YYYYMMDD` with
+  matching start/end types. `TZID` / `VTIMEZONE` conversion, `RRULE`
+  recurrence, and `VALARM` reminders are not built in.
+- Pools bound `maxConnections` and support cancellation. High-fanout
+  wait-queue caps (`maxWaiters`) and write-side socket deadlines remain
+  deferred for typical short-lived serverless invocations.
+- Additional runtimes need native outbound TCP/STARTTLS and an
+  `EdgeSocketConnector` adapter. The Deno adapter remains supported through
+  Deno's announced October 2027 maintenance window and will be re-evaluated
+  afterward.
+- Provider helpers exist for Google Workspace, Microsoft 365, SES, Yandex, and
+  custom relays. Reproducible community compatibility reports and PRs with
+  concrete success criteria remain welcome.
+
+These enhancements are demand-driven, not a committed roadmap.
+
+### Out of scope — permanent non-goals
+
+- Provider HTTP REST SDK wrappers or multi-provider routers (Resend, SendGrid,
+  Postmark, SES HTTP, Gmail REST, Microsoft Graph).
+- OAuth consent flows, refresh-token storage, or secret custody.
+- Inbound email, POP3/IMAP, mailbox polling, or MIME parsing.
+- Webhook receivers, bounce/complaint normalization, suppression lists,
+  open/click tracking, templating engines, or campaign management.
+- Runtimes without outbound TCP (Vercel Edge, browsers), Workers port `25`,
+  or plain Node.js runtime support on the default `cloudflare:sockets`
+  entrypoint.
+
+### Maintenance posture
+
+Feature-complete, low-maintenance core: reproducible protocol/runtime bug fixes,
+security fixes, and Workers/Deno compatibility updates continue on the latest
+release line. This is a community project without a commercial SLA.
+
+## Integration guardrails
+
 - Keep runtime-specific code behind Cloudflare or Deno entrypoints.
 - Keep runnable samples under `sample/`.
-- Do not read or print `.env` secrets unless a live smoke explicitly requires
-  them.
+- Keep OAuth, secret custody, and permanent non-goals outside the OSS core.
+- Do not read or print `.env` secrets unless an explicitly authorized live
+  smoke requires them.
+- Consult `README.md` for the canonical scope and maintenance boundary,
+  `CLIENT-INTEGRATION.md` for API details, and `CHANGELOG.md` for release history.
 
 ## Checks
 

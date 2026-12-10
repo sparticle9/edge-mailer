@@ -113,19 +113,74 @@ use `method: 'CANCEL'` with the same UID. Times use UTC basic format
 Timezone conversion and recurring events are not provided. MIME/ICS tests do not
 prove RSVP rendering in every mail client; test the clients your users rely on.
 
-## Where this package does not fit
+## Scope & maintenance boundary
 
-Choose a broader email service when you need campaign management, suppression
-lists, delivery webhooks, open/click analytics, inbound mail, or an operator UI.
-These features are outside the SMTP library's scope. The default entrypoint is
-Cloudflare-specific; plain Node.js and runtimes without outbound TCP are not
-supported runtime targets.
+### Supported & proven today
 
-## Help shape the next release
+The zero-third-party-runtime-dependency SMTP core is production-proven in real
+Worker workloads. Workers (`edge-mailer` / `edge-mailer/cloudflare`) and Deno
+CLI / self-hosted Deno (`edge-mailer/deno` /
+`jsr:@sparticle9/edge-mailer/deno`) support:
 
-The contact-form and durable outbox starters are available with automated failure
-recovery scenarios. The most valuable follow-ups are dated provider acceptance results
-for both runtimes, independent DKIM verification, real mail-client invite
-screenshots, and attachment memory measurements. Report the workflow you need
-and a concrete success criterion in a
-[feature proposal](https://github.com/sparticle9/edge-mailer/issues/new/choose).
+- Implicit TLS on `465`, STARTTLS on `587` / `2525`, and required TLS by default
+  for authenticated connections.
+- `PLAIN`, `LOGIN`, `CRAM-MD5`, and token-only `XOAUTH2`, UTF-8 credentials,
+  and caller-ordered `authType` preferences.
+- Capability-aware `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`,
+  `DSN`, and no-send `probe()`.
+- Single sends, reusable `connect` sessions, `sendBatch` / `sendMany` with
+  `RSET` recovery, bounded `createPool` connections, and `AbortSignal`
+  cancellation across connect, pool acquisition, STARTTLS, token callbacks,
+  and sends.
+- Multipart text/HTML, custom headers, CC/BCC, Reply-To, outbound threading,
+  RFC 2047 UTF-8 display names/subjects, RFC 2231 UTF-8 attachment filenames,
+  raw byte / `Blob` / inline CID attachments, UTF-8 `.ics`
+  (`REQUEST` / `CANCEL` / `PUBLISH`), and folded RSA-SHA256 DKIM.
+- Structured receipts/errors (including `delivery_unknown`) and redacted
+  observation hooks.
+
+Automated Workers, real local SMTP/TCP, D1 starter, package-archive, and Deno
+test suites back this core. Qualify your own relay with `probe()` and the
+[smoke scripts](README.md#smoke-and-dsn-evidence); SMTP acceptance is not an
+inbox-delivery guarantee.
+
+### Yet to be done — demand-driven, not actively scheduled
+
+- **Streaming SMTP `DATA`:** MIME and base64 attachments are composed in memory,
+  not streamed from `ReadableStream`. Multi-megabyte PDFs or exports from
+  object storage such as R2 can pressure Workers' 128 MB isolate memory limit.
+  Keep attachments small and use signed download links for large files.
+- **Richer calendars:** UTC `YYYYMMDDTHHMMSSZ` and all-day `YYYYMMDD` are
+  supported with matching start/end types. `TZID` / `VTIMEZONE` conversion,
+  `RRULE` recurrence, and `VALARM` reminders are not built in.
+- **High-fanout pool controls:** `maxConnections` and cancellation are supported;
+  wait-queue caps (`maxWaiters`) and write-side socket deadlines remain deferred
+  for typical short-lived serverless invocations.
+- **More runtime adapters:** native outbound TCP/STARTTLS runtimes can integrate
+  through `EdgeSocketConnector`. The Deno adapter remains supported through
+  Deno's announced October 2027 maintenance window, then will be re-evaluated.
+- **Provider compatibility reports:** helpers cover Google Workspace,
+  Microsoft 365, SES, Yandex, and custom relays. Reproducible reports and PRs
+  with concrete success criteria remain welcome via a
+  [feature proposal](https://github.com/sparticle9/edge-mailer/issues/new/choose).
+
+### Out of scope — permanent non-goals
+
+Choose another service for provider HTTP REST SDK wrappers or multi-provider
+routing (Resend, SendGrid, Postmark, SES HTTP, Gmail REST, Microsoft Graph);
+OAuth consent, refresh-token storage, or secret custody; inbound email,
+POP3/IMAP, mailbox polling, or MIME parsing; webhook receivers,
+bounce/complaint normalization, suppression lists, open/click tracking,
+templating engines, or campaign management.
+
+Runtimes without outbound TCP (Vercel Edge, browsers) and Workers port `25`
+are not supported. The default `cloudflare:sockets` entrypoint does not support
+plain Node.js execution.
+
+### Maintenance posture
+
+The core is feature-complete and low-maintenance. Reproducible protocol/runtime
+bug fixes, security fixes, and Workers/Deno compatibility updates continue on
+the latest release line, as a community project without a commercial SLA.
+The [README boundary](README.md#scope--maintenance-boundary) is the project
+scope reference, not an open sprint backlog.

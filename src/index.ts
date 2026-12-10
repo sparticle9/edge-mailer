@@ -4,7 +4,7 @@
  *
  * The default entrypoint is intended for Cloudflare Workers and other build
  * pipelines that understand the `cloudflare:sockets` module. Use
- * `edge-mailer/deno` for Deno CLI or Deno Deploy.
+ * `edge-mailer/deno` for Deno CLI or self-hosted Deno.
  *
  * @module edge_mailer
  */

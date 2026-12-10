@@ -63,7 +63,7 @@ public key (`p=...`); leave `DKIM_PRIVATE_KEY` unset.
 
 ## GitHub Actions deployment
 
-[Deploy either SMTP sample from an explicit `.env.*` file](deploy), with one
+[Deploy the Cloudflare SMTP sample from an explicit `.env.deploy.cloudflare` file](deploy), with one
 CLI upload and a manual workflow run. Live SMTP sending is an optional checkbox.
 
 ## Application starters (0.8.5)

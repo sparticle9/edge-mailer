@@ -4,7 +4,8 @@ Edge Mailer is a serverless SMTP submission toolkit for applications that need
 to send through existing SMTP infrastructure from modern edge runtimes.
 
 The current implementation supports Cloudflare Workers and Deno as first-class
-edge runtimes. The public API is versioned as a `0.x` prerelease surface.
+runtimes. It is production-proven in real Worker SMTP workloads, while the public
+API remains versioned as a `0.x` prerelease surface.
 
 Install from npm for Cloudflare Workers and Node-compatible build pipelines:
 
@@ -86,55 +87,80 @@ metadata rejects control characters and requires bare mailbox addresses; use
 The new `delivery_unknown` error reason must be reconciled before retrying.
 See [SECURITY.md](SECURITY.md) for trust boundaries.
 
-## Scope
+## Scope & maintenance boundary
 
-Supported today:
+### Supported & proven today
 
-- Cloudflare Workers outbound TCP sockets through `edge-mailer/cloudflare`.
-- Deno CLI direct SMTP through `edge-mailer/deno`; hosted deployments target Cloudflare Workers only.
-- SMTP over implicit TLS on port `465`.
-- SMTP with STARTTLS on port `587`.
-- `PLAIN`, `LOGIN`, legacy `CRAM-MD5`, and token-only `XOAUTH2`
-  authentication.
-- SMTP extensions: `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`,
-  `REQUIRETLS`, and `DSN` when advertised by the server.
-- Abortable connect/send/batch operations through `AbortSignal`.
-- Explicit TLS policy controls for required STARTTLS or implicit TLS.
-- No-send SMTP capability probing for onboarding providers.
-- Provider profile helpers for Google Workspace, Microsoft 365, SES SMTP,
-  Yandex SMTP, and custom SMTP.
-- Plain text, HTML, custom headers, CC, BCC, reply-to, inline/CID
-  attachments, raw `Uint8Array`/`ArrayBuffer`/`Blob` attachment content, and
-  attachment transfer encodings `base64`, `7bit`, and `quoted-printable`.
-- Batch sending over one SMTP session and bounded connection pools.
-- DKIM signing with RSA private keys.
-- Typed outbound `Message-ID`, `In-Reply-To`, and `References` headers.
-- Structured send receipts with attempt id, duration, message id, thread
-  headers, envelope, accepted recipients, final SMTP response, response code,
-  and message size.
-- Structured SMTP errors with stage, command, response code, enhanced status
-  code, transient classification, reason, retry hint, and next action.
-- Optional observation events for SMTP lifecycle timing, redacted transcript
-  summaries, and lightweight pool activity.
-- Agent-facing `llms.txt` and a repo-local Edge Mailer skill artifact.
+What works out of the box, with zero third-party runtime dependencies:
 
-Not supported yet:
+- Direct SMTP over implicit TLS (`465`) and STARTTLS (`587` / `2525`) from
+  Cloudflare Workers (`edge-mailer`, `edge-mailer/cloudflare`) and Deno CLI /
+  self-hosted Deno (`edge-mailer/deno`, `jsr:@sparticle9/edge-mailer/deno`).
+- `PLAIN`, `LOGIN`, `CRAM-MD5`, and token-only `XOAUTH2`, including UTF-8
+  credentials and caller-ordered `authType` preferences, with required-TLS-by-default
+  safety.
+- Capability-aware `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`,
+  `DSN`, and no-send `probe()`.
+- Single sends, reusable sessions (`connect`), batches (`sendBatch` / `sendMany`
+  with `RSET` recovery), and bounded pools (`createPool`). `AbortSignal`
+  cancellation covers connect, pool acquisition, STARTTLS upgrade, token callbacks,
+  and sends.
+- Multipart MIME: text, HTML, custom headers, CC/BCC, Reply-To, outbound threading,
+  RFC 2047 UTF-8 display names/subjects, RFC 2231 UTF-8 attachment filenames, and
+  raw byte / `Blob` / inline CID attachments.
+- UTF-8 `.ics` calendar invites (`REQUEST` / `CANCEL` / `PUBLISH`), folded
+  RSA-SHA256 DKIM signing, structured receipts/errors (including
+  `delivery_unknown`), and redacted observation hooks.
 
-- Direct SMTP from Vercel Edge or other runtimes without outbound TCP sockets.
-- True streaming SMTP `DATA` for large attachments.
-- Open/click tracking, provider webhook receivers, bounce normalization, or
-  inbox-placement analytics.
-- HTTP provider SDK wrappers.
+Production-proven in real Worker SMTP workloads, backed by automated Workers,
+real local SMTP/TCP, D1 starter, package-archive, and Deno test suites. This is
+not a universal provider or inbox-placement guarantee. Use [`probe()`](#capability-probe)
+and the repository's [smoke scripts](#smoke-and-dsn-evidence) to qualify your own
+SMTP relay; see [DEVELOPMENT.md](https://github.com/sparticle9/edge-mailer/blob/main/DEVELOPMENT.md)
+for local checks and reporting guidance.
 
-Calendar invites are supported via `icalendar` on `EmailOptions`, which
-creates a UTF-8 `.ics` attachment. Verify RSVP rendering in your target mail clients.
+### Yet to be done — known limits, not actively scheduled
 
-See [CLIENT-INTEGRATION.md](CLIENT-INTEGRATION.md) for client-side runtime
-imports, SMTP options, envelope/DSN usage, and real-server functional
-verification. See [DEVELOPMENT.md](https://github.com/sparticle9/edge-mailer/blob/main/DEVELOPMENT.md) for local checks, smoke
-testing, runtime samples, and reporting guidance. A sectioned `env.example` at
-the repo root covers the common SMTP, XOAUTH2, DSN, sample, and Graph showcase
-scenarios.
+These are demand-driven enhancements, not a committed roadmap:
+
+- **Streaming SMTP `DATA` composition:** MIME messages and base64 attachments
+  are composed in memory before `DATA`. True chunked streaming from
+  `ReadableStream` sources is not implemented. For example, sending multi-megabyte
+  PDFs or exports directly from object storage such as Cloudflare R2 can pressure
+  Workers' 128 MB isolate memory limit. Keep attachments small and use signed
+  download links for large files.
+- **Richer iCalendar semantics:** `.ics` generation covers UTC timestamps
+  (`YYYYMMDDTHHMMSSZ`) and all-day dates (`YYYYMMDD`), with matching start/end
+  value types. `TZID` / `VTIMEZONE` conversion, `RRULE` recurrence, and
+  `VALARM` reminders are not built in.
+- **High-fanout pool controls:** pools bound `maxConnections` and support
+  `AbortSignal` cancellation. Wait-queue caps (`maxWaiters`) and write-side socket
+  deadlines remain deferred for typical short-lived serverless invocations.
+- **Additional runtime adapters & post-2027 Deno evaluation:** runtimes with native
+  outbound TCP/STARTTLS can integrate via `EdgeSocketConnector`. The Deno adapter
+  remains supported through Deno's announced October 2027 maintenance window and
+  will be re-evaluated afterward.
+- **Community provider compatibility reports:** profile helpers exist for Google
+  Workspace, Microsoft 365, SES SMTP, Yandex, and custom relays. Reproducible
+  provider reports and PRs with concrete success criteria remain welcome.
+
+### Out of scope — permanent non-goals
+
+- Provider HTTP REST SDK wrappers or multi-provider routers (Resend, SendGrid,
+  Postmark, SES HTTP, Gmail REST, Microsoft Graph).
+- OAuth consent flows, refresh-token storage, or secret custody.
+- Inbound email, POP3/IMAP, mailbox polling, or MIME parsing.
+- Webhook receivers, bounce/complaint normalization, suppression lists, open/click
+  tracking, templating engines, or campaign management.
+- Runtimes without outbound TCP sockets (Vercel Edge, browsers), Cloudflare
+  Workers port `25`, or plain Node.js runtime support on the default
+  `cloudflare:sockets` entrypoint.
+
+See [CLIENT-INTEGRATION.md](CLIENT-INTEGRATION.md) for runtime imports, SMTP
+options, envelope/DSN usage, and real-server functional verification. The
+[maintenance posture](#maintenance-posture) below describes ongoing support.
+A sectioned `env.example` at the repo root covers common SMTP, XOAUTH2, DSN,
+sample, and Graph showcase scenarios.
 
 ## Repository Shape
 
@@ -224,41 +250,41 @@ Runnable samples and deploy quickstarts live in [sample](https://github.com/spar
 
 ## Runtime Matrix
 
-| Capability              | Cloudflare Workers                                                                                                                | Deno CLI / self-hosted runtime                                                  |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Import path             | `edge-mailer/cloudflare`                                                                                                          | `edge-mailer/deno`                                                              |
-| Runtime class           | `EdgeMailer`                                                                                                                      | `DenoMailer`                                                                    |
-| Socket backend          | `cloudflare:sockets`                                                                                                              | `Deno.connect`, `Deno.connectTls`, `Deno.startTls`                              |
-| Direct SMTP             | Yes, outbound TCP sockets                                                                                                         | Yes, Deno TCP/TLS sockets                                                       |
-| Port `587` STARTTLS     | Yes                                                                                                                               | Yes                                                                             |
-| Port `465` implicit TLS | Yes                                                                                                                               | Yes                                                                             |
-| Port `25`               | Not supported by Cloudflare Workers                                                                                               | Not recommended; provider/runtime policy may vary                               |
-| Auth                    | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`                                                                                           | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`                                         |
-| SMTP extensions         | `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`, `DSN`                                                                 | Same shared SMTP core                                                           |
-| Message features        | Text, HTML, custom headers, CC/BCC, reply-to, outbound threading headers, inline/CID attachments, raw byte/Blob attachment inputs | Same shared MIME/message builder                                                |
-| Pooling and batch       | Bounded pool, `send`, `sendBatch`, `sendMany`                                                                                     | Same API and behavior                                                           |
-| DKIM                    | RSA DKIM signing before `DATA`                                                                                                    | Same DKIM implementation                                                        |
-| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated local Deno SMTP tests                                                |
-| Status                  | First-class edge runtime support                                                                                                  | First-class edge runtime support                                                |
+| Capability              | Cloudflare Workers                                                                                                                | Deno CLI / self-hosted runtime                     |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Import path             | `edge-mailer/cloudflare`                                                                                                          | `edge-mailer/deno`                                 |
+| Runtime class           | `EdgeMailer`                                                                                                                      | `DenoMailer`                                       |
+| Socket backend          | `cloudflare:sockets`                                                                                                              | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` |
+| Direct SMTP             | Yes, outbound TCP sockets                                                                                                         | Yes, Deno TCP/TLS sockets                          |
+| Port `587` STARTTLS     | Yes                                                                                                                               | Yes                                                |
+| Port `465` implicit TLS | Yes                                                                                                                               | Yes                                                |
+| Port `25`               | Not supported by Cloudflare Workers                                                                                               | Not recommended; provider/runtime policy may vary  |
+| Auth                    | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`                                                                                           | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`            |
+| SMTP extensions         | `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`, `DSN`                                                                 | Same shared SMTP core                              |
+| Message features        | Text, HTML, custom headers, CC/BCC, reply-to, outbound threading headers, inline/CID attachments, raw byte/Blob attachment inputs | Same shared MIME/message builder                   |
+| Pooling and batch       | Bounded pool, `send`, `sendBatch`, `sendMany`                                                                                     | Same API and behavior                              |
+| DKIM                    | RSA DKIM signing before `DATA`                                                                                                    | Same DKIM implementation                           |
+| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated local Deno SMTP tests                    |
+| Status                  | First-class edge runtime support                                                                                                  | First-class edge runtime support                   |
 
 Cloudflare Workers is the only supported hosted deployment target. Following
 [the Deno team joining Cloudflare](https://deno.com/blog/cloudflare)
 ([Cloudflare announcement](https://blog.cloudflare.com/deno-joins-cloudflare/)),
-the Deno runtime is scheduled for a 12-month maintenance window (through October
-2027) before sunsetting active core development; Edge Mailer is keeping its Deno
+the Deno runtime is scheduled for a 12-month maintenance window (through October 2027) before sunsetting active core development; Edge Mailer is keeping its Deno
 runtime adapter and npm/JSR distribution for now and will re-evaluate as the
 ecosystem evolves.
 
-## Next priorities
+## Maintenance posture
 
-The release is intended for small transactional workflows. The next adoption
-work is fresh provider acceptance results for both runtimes, independent DKIM verification,
-calendar client testing, and attachment memory measurements. These are tracked
-with user stories and success criteria in [USE-CASES.md](USE-CASES.md).
+Edge Mailer is a feature-complete, low-maintenance core. Reproducible
+protocol/runtime bug fixes, security fixes, and Workers/Deno compatibility
+updates continue on the latest release line. This is a community project
+without a commercial SLA; demand-driven enhancements above are not actively
+scheduled.
 
-Streaming DATA, provider HTTP SDKs, inbound mail, and campaign analytics remain
-outside the current scope. Use links for large assets and keep application
-concurrency bounded.
+See [USE-CASES.md](USE-CASES.md) for workflow recipes and application
+responsibilities. Keep application concurrency bounded and qualify your relay
+before production use.
 
 ## Contributing and security
 

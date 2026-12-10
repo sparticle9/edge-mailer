@@ -52,6 +52,10 @@ const receipt = await EdgeMailer.send(
 )
 ```
 
+`authType` arrays select the first server-supported mechanism in caller
+preference order: `['plain', 'login']` prefers PLAIN over LOGIN. Password
+authentication supports UTF-8 credentials; TLS remains required by default.
+
 `send()` resolves to a structured receipt:
 
 ```ts
@@ -184,6 +188,12 @@ await EdgeMailer.send(config, {
 })
 ```
 
+Calendar `start` and `end` must use matching value types: UTC DATE-TIME
+(`YYYYMMDDTHHMMSSZ`) or all-day DATE (`YYYYMMDD`, with an exclusive end date).
+`dtstamp`, when provided, must always be a UTC DATE-TIME (`YYYYMMDDTHHMMSSZ`),
+even for all-day events. `TZID`/`VTIMEZONE` conversion, `RRULE` recurrence, and
+`VALARM` reminders are not built in.
+
 ### Obtaining XOAUTH2 Credentials
 
 Edge Mailer consumes a short-lived access token at send time. It does **not**
@@ -255,7 +265,7 @@ const pool = EdgeMailer.createPool({
 })
 
 try {
-  const receipt = await pool.send(email)
+  const receipt = await pool.send(email, { signal: request.signal })
   console.log(receipt.messageId)
 } finally {
   await pool.close()
@@ -264,7 +274,10 @@ try {
 
 For Cloudflare Workers, create and close pools inside a request, queue, or
 scheduled handler. Do not rely on a global SMTP socket surviving across Worker
-invocations.
+invocations. `pool.send(email, { signal })` cancels both waiting for a pool
+connection and the send itself. Cancellation also covers connect, STARTTLS
+upgrade, and token callbacks. Pools bound connections, not the wait queue;
+`maxWaiters` and write-side socket deadlines are not implemented.
 
 ## Observation
 
@@ -342,11 +355,23 @@ the visible `From:` domain when DKIM is used for DMARC. Multiple DKIM signatures
 are valid, but avoid double-signing unless you intentionally need both Edge
 Mailer and the provider to sign.
 
+Edge Mailer signs with RSA-SHA256 and folds long `DKIM-Signature` headers for
+SMTP line-length compliance.
+
 The default signed header list is `from`, `to`, `subject`, `date`,
 `message-id`, `mime-version`, and `content-type`; override it with
 `dkim.headerFieldNames`.
 
 ## MIME Attachments
+
+Use `{ name, email }` for non-ASCII display names; display names and subjects
+are encoded as RFC 2047 UTF-8 encoded-words. Non-ASCII attachment filenames use
+RFC 2231 UTF-8 parameters. Pass the original Unicode strings, not pre-encoded
+header fragments.
+
+MIME messages and base64 attachments are composed in memory before SMTP `DATA`;
+`ReadableStream` composition is not implemented. Keep attachments small and
+use signed download links for large files.
 
 Attachments from strings default to the previous base64-string behavior:
 

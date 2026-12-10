@@ -1,5 +1,10 @@
 # Open-source readiness review — 0.8.0
 
+> Historical 0.8.0 / 0.8.5 readiness audit record, preserved for reference.
+> For current project status, see [README.md](README.md#scope--maintenance-boundary)
+> (scope and maintenance boundaries) and [CHANGELOG.md](CHANGELOG.md)
+> (current release history).
+
 Reviewed on 2026-09-08, starting from `f2672363d5bd16aaba8f2bedf476dc1693e397d9`.
 The repository was already public and npm's latest release was 0.7.5. This
 review prepares the previously unreleased local work and the fixes below as
