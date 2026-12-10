@@ -2049,11 +2049,16 @@ export class SmtpMailer {
   }
 
   private async body(prepared: PreparedEmail, signal?: AbortSignal) {
+    const streamController =
+      prepared.data === undefined ? new AbortController() : undefined
+    const removeStreamAbort = streamController
+      ? this.pipeAbort(signal, streamController, 'body')
+      : undefined
     const stream =
       prepared.data === undefined
         ? prepared.email.streamSmtpDataChunks({
             limits: prepared.limits,
-            signal,
+            signal: streamController!.signal,
           })
         : undefined
     let actualSize = prepared.size
@@ -2077,12 +2082,16 @@ export class SmtpMailer {
           ? this.messageSizeError(error.message, 'body', error)
           : error
       // Never send RSET while the peer is still interpreting DATA. Close first,
-      // and initiate generator cleanup without waiting indefinitely on a hung source.
+      // abort the attachment stream signal so any blocked read wakes/cancels
+      // immediately, and initiate generator cleanup without waiting indefinitely.
       await this.abortConnection(bodyError)
+      streamController?.abort(bodyError)
       if (stream) {
         void stream.return({ size: 0 }).catch(() => undefined)
       }
       throw bodyError
+    } finally {
+      removeStreamAbort?.()
     }
     const response = await this.readTimeout('body', '<message body>')
     if (!response.startsWith('2')) {

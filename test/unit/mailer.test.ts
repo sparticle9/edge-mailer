@@ -158,7 +158,7 @@ describe('EdgeMailer', () => {
             maxAttachmentBytes: 4096,
             maxTotalAttachmentBytes: 4096,
           },
-          signal: undefined,
+          signal: expect.any(AbortSignal),
         })
         expect(
           events.find(event => event.type === 'mail.compose.completed')
@@ -517,7 +517,8 @@ describe('EdgeMailer', () => {
       greet()
       acceptData()
       const pull = vi.fn(() => new Promise<void>(() => {}))
-      const input = new ReadableStream<Uint8Array>({ pull })
+      const cancel = vi.fn()
+      const input = new ReadableStream<Uint8Array>({ pull, cancel })
       const mailer = await EdgeMailer.connect(config)
       const started = Date.now()
       const result = mailer.send({
@@ -532,6 +533,7 @@ describe('EdgeMailer', () => {
       })
       expect(Date.now() - started).toBeLessThan(1000)
       expect(pull).toHaveBeenCalledOnce()
+      expect(cancel).toHaveBeenCalledTimes(1)
       expect(mockSocket.close).toHaveBeenCalled()
       expect(mailer.isActive()).toBe(false)
       expect(writtenLines().join('')).not.toContain('\r\n.\r\n')
