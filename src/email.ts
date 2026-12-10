@@ -7,39 +7,58 @@ import {
 import { createIcsAttachment, type ICalendarOptions } from './icalendar.ts'
 
 /** Encodes non-ASCII header text using RFC 2047 quoted-printable words. */
-export function encodeHeader(text: string): string {
+export function encodeHeader(
+  text: string,
+  options?: { phrase?: boolean },
+): string {
   assertHeaderValue(text, 'Header text')
   // If the text contains any non-ASCII characters, encode the whole string
   if (!/[^\x00-\x7F]/.test(text)) {
     return text
   }
-  const bytes = encode(text)
-  let encoded = ''
-
-  for (const byte of bytes) {
-    // RFC 2047 specific rules for headers:
-    // - Printable ASCII except ?, =, _, and space
-    // - Space becomes underscore
-    if (
-      byte >= 33 &&
-      byte <= 126 &&
-      byte !== 63 &&
-      byte !== 61 &&
-      byte !== 95
-    ) {
-      // 63 = '?', 61 = '=', 95 = '_'
-      encoded += String.fromCharCode(byte)
-    } else if (byte === 32) {
-      // Space becomes underscore in headers (RFC 2047)
-      encoded += '_'
-    } else {
-      // Encode everything else
-      encoded += `=${byte.toString(16).toUpperCase().padStart(2, '0')}`
+  const words: string[] = []
+  let payload = ''
+  for (const char of text) {
+    let encoded = ''
+    for (const byte of encode(char)) {
+      const literal = options?.phrase
+        ? /[A-Za-z0-9!*+\-/]/.test(String.fromCharCode(byte))
+        : byte >= 33 && byte <= 126 && ![63, 61, 95].includes(byte)
+      encoded +=
+        byte === 32
+          ? '_'
+          : literal
+            ? String.fromCharCode(byte)
+            : `=${byte.toString(16).toUpperCase().padStart(2, '0')}`
     }
+    // Keep every UTF-8 codepoint intact within the 75-character word limit.
+    if (payload.length + encoded.length > 63) {
+      words.push(`=?UTF-8?Q?${payload}?=`)
+      payload = ''
+    }
+    payload += encoded
   }
-
-  return `=?UTF-8?Q?${encoded}?=`
+  words.push(`=?UTF-8?Q?${payload}?=`)
+  return words.join('\r\n ')
 }
+
+function displayName(name: string): string {
+  return /[^\x00-\x7F]/.test(name)
+    ? encodeHeader(name, { phrase: true })
+    : `"${quoteHeaderValue(name)}"`
+}
+
+const SINGLETON_HEADERS = [
+  'From',
+  'To',
+  'CC',
+  'Reply-To',
+  'Subject',
+  'Date',
+  'Message-ID',
+  'In-Reply-To',
+  'References',
+]
 
 /** Email address with an optional display name. */
 export type User = { name?: string; email: string }
@@ -155,6 +174,9 @@ export class Email {
   /** Custom MIME headers. */
   public readonly headers: Record<string, string>
 
+  // Only internally generated values may contain RFC 2047 folding whitespace.
+  private readonly generatedHeaders = new Map<string, string>()
+
   /** Marks this email as sent for callers tracking queued send state. */
   public setSent!: () => void
   /** Marks this email as failed for callers tracking queued send state. */
@@ -181,7 +203,7 @@ export class Email {
     } else {
       this.reply = options.reply ? { ...options.reply } : undefined
     }
-    this.to = Email.toUsers(options.to)!
+    this.to = Email.toUsers(options.to) || []
     this.cc = Email.toUsers(options.cc)
     this.bcc = Email.toUsers(options.bcc)
 
@@ -205,7 +227,14 @@ export class Email {
         }
       : undefined
     this.dsnOverride = options.dsnOverride
-    this.headers = { ...options.headers }
+    this.headers = Object.create(null)
+    for (const [key, value] of Object.entries(options.headers || {})) {
+      const canonical =
+        SINGLETON_HEADERS.find(
+          name => name.toLowerCase() === key.toLowerCase(),
+        ) || key
+      if (this.headers[canonical] === undefined) this.headers[canonical] = value
+    }
   }
 
   private static toUsers(
@@ -256,7 +285,12 @@ export class Email {
       if (!/^[!-9;-~]+$/.test(key)) {
         throw new Error('Invalid MIME header name')
       }
-      assertHeaderValue(value, 'MIME header value')
+      assertHeaderValue(
+        this.generatedHeaders.get(key) === value
+          ? value.replace(/\r\n /g, '')
+          : value,
+        'MIME header value',
+      )
       if (key.toLowerCase() === 'bcc') {
         continue
       }
@@ -415,15 +449,47 @@ export class Email {
     ) {
       throw new Error('Invalid attachment disposition or encoding')
     }
-    const filename = quoteHeaderValue(attachment.filename)
+    const international = /[^\x00-\x7F]/.test(attachment.filename)
+    const fallback = attachment.filename.replace(/[^\x00-\x7F]+/g, '_')
+    const asciiFilename = /[A-Za-z0-9]/.test(fallback.replace(/\.[^.]*$/, ''))
+      ? fallback
+      : `attachment${fallback.match(/\.[A-Za-z0-9]+$/)?.[0] || ''}`
+    const filename = quoteHeaderValue(
+      international ? asciiFilename.slice(0, 120) : attachment.filename,
+    )
+    const extendedParameter = (name: string) => {
+      const tokens = Array.from(encode(attachment.filename), byte =>
+        /[A-Za-z0-9!#$&+\-.^_`|~]/.test(String.fromCharCode(byte))
+          ? String.fromCharCode(byte)
+          : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`,
+      )
+      const chunks: string[] = []
+      let chunk = "UTF-8''"
+      for (const token of tokens) {
+        if (chunk.length + token.length > 60) {
+          chunks.push(chunk)
+          chunk = ''
+        }
+        chunk += token
+      }
+      chunks.push(chunk)
+      return chunks
+        .map(
+          (value, index) =>
+            `    ${name}${chunks.length === 1 ? '*' : `*${index}*`}=${value}`,
+        )
+        .join(';\r\n')
+    }
     let part = `--${boundary}\r\n`
-    part += `Content-Type: ${mimeType}; name="${filename}"\r\n`
-    part += `Content-Description: ${attachment.filename}\r\n`
+    part += `Content-Type: ${mimeType}; name="${filename}"`
+    if (international) part += `;\r\n${extendedParameter('name')}`
+    part += `\r\nContent-Description: ${encodeHeader(attachment.filename)}\r\n`
     if (attachment.contentId) {
       assertHeaderValue(attachment.contentId, 'Attachment content id')
       part += `Content-ID: <${attachment.contentId.replace(/[<>]/g, '')}>\r\n`
     }
     part += `Content-Disposition: ${disposition}; filename="${filename}";\r\n`
+    if (international) part += `${extendedParameter('filename')};\r\n`
     part += `    creation-date="${new Date().toUTCString()}";\r\n`
     part += `Content-Transfer-Encoding: ${encoding}\r\n\r\n`
     part += `${this.encodedAttachmentContent(attachment, encoding)}\r\n\r\n`
@@ -565,6 +631,7 @@ export class Email {
   }
 
   private resolveHeader() {
+    const existing = new Set(Object.keys(this.headers))
     this.resolveFrom()
     this.resolveTo()
     this.resolveReply()
@@ -575,17 +642,24 @@ export class Email {
       this.headers['Message-ID'] ??
       this.messageId ??
       `<${crypto.randomUUID()}@${this.from.email.split('@').pop()}>`
-    if (!this.headers['In-Reply-To'] && this.inReplyTo) {
+    if (this.headers['In-Reply-To'] === undefined && this.inReplyTo) {
       this.headers['In-Reply-To'] = this.inReplyTo
     }
-    if (!this.headers['References'] && this.references) {
+    if (this.headers['References'] === undefined && this.references) {
       this.headers['References'] = Array.isArray(this.references)
         ? this.references.join(' ')
         : this.references
     }
+    for (const [key, value] of Object.entries(this.headers)) {
+      if (!existing.has(key)) this.generatedHeaders.set(key, value)
+    }
   }
 
   private validate() {
+    if (!this.to.length) throw new Error('At least one recipient is required')
+    if (this.envelope?.to !== undefined && !this.envelope.to.length) {
+      throw new Error('At least one envelope recipient is required')
+    }
     for (const user of [
       this.from,
       ...this.to,
@@ -623,23 +697,23 @@ export class Email {
   }
 
   private resolveFrom() {
-    if (this.headers['From']) {
+    if (this.headers['From'] !== undefined) {
       return
     }
     let from = this.from.email
     if (this.from.name) {
-      from = `"${quoteHeaderValue(encodeHeader(this.from.name))}" <${from}>`
+      from = `${displayName(this.from.name)} <${from}>`
     }
     this.headers['From'] = from
   }
 
   private resolveTo() {
-    if (this.headers['To']) {
+    if (this.headers['To'] !== undefined) {
       return
     }
     const toAddresses = this.to.map(user => {
       if (user.name) {
-        return `"${quoteHeaderValue(encodeHeader(user.name))}" <${user.email}>`
+        return `${displayName(user.name)} <${user.email}>`
       }
       return user.email
     })
@@ -647,7 +721,7 @@ export class Email {
   }
 
   private resolveSubject() {
-    if (this.headers['Subject']) {
+    if (this.headers['Subject'] !== undefined) {
       return
     }
     if (this.subject) {
@@ -656,26 +730,26 @@ export class Email {
   }
 
   private resolveReply() {
-    if (this.headers['Reply-To']) {
+    if (this.headers['Reply-To'] !== undefined) {
       return
     }
     if (this.reply) {
       let replyAddress = this.reply.email
       if (this.reply.name) {
-        replyAddress = `"${quoteHeaderValue(encodeHeader(this.reply.name))}" <${replyAddress}>`
+        replyAddress = `${displayName(this.reply.name)} <${replyAddress}>`
       }
       this.headers['Reply-To'] = replyAddress
     }
   }
 
   private resolveCC() {
-    if (this.headers['CC']) {
+    if (this.headers['CC'] !== undefined) {
       return
     }
     if (this.cc) {
       const ccAddresses = this.cc.map(user => {
         if (user.name) {
-          return `"${quoteHeaderValue(encodeHeader(user.name))}" <${user.email}>`
+          return `${displayName(user.name)} <${user.email}>`
         }
         return user.email
       })

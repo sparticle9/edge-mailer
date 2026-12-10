@@ -95,7 +95,7 @@ function utcNow(): string {
  * Serializes calendar event options into a valid iCalendar string (RFC 5545 VCALENDAR).
  */
 export function createIcsString(options: ICalendarOptions): string {
-  const dtstamp = options.dtstamp || utcNow()
+  const dtstamp = options.dtstamp ?? utcNow()
   const uid = options.uid || crypto.randomUUID()
   const seq = options.sequence ?? 0
   const method = options.method || 'REQUEST'
@@ -111,6 +111,51 @@ export function createIcsString(options: ICalendarOptions): string {
     if (!/^(?:\d{8}|\d{8}T\d{6}Z)$/.test(date)) {
       throw new Error('Calendar dates must use YYYYMMDD or YYYYMMDDTHHMMSSZ')
     }
+  }
+  if (!/^\d{8}T\d{6}Z$/.test(dtstamp)) {
+    throw new Error(
+      'Calendar dtstamp must use UTC DATE-TIME (YYYYMMDDTHHMMSSZ)',
+    )
+  }
+  if (options.start.length !== options.end.length) {
+    throw new Error(
+      'Calendar start and end must have matching DATE or DATE-TIME formats',
+    )
+  }
+  for (const date of [options.start, options.end, dtstamp]) {
+    const year = Number(date.slice(0, 4))
+    const month = Number(date.slice(4, 6))
+    const day = Number(date.slice(6, 8))
+    const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+    const days = [
+      31,
+      leapYear ? 29 : 28,
+      31,
+      30,
+      31,
+      30,
+      31,
+      31,
+      30,
+      31,
+      30,
+      31,
+    ]
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > days[month - 1] ||
+      (date.length > 8 &&
+        (Number(date.slice(9, 11)) > 23 ||
+          Number(date.slice(11, 13)) > 59 ||
+          Number(date.slice(13, 15)) > 60))
+    ) {
+      throw new Error('Calendar date has invalid calendar components')
+    }
+  }
+  if (options.end < options.start) {
+    throw new Error('Calendar end must not precede start')
   }
   const parameter = (name: string) => {
     assertHeaderValue(name, 'Calendar display name')

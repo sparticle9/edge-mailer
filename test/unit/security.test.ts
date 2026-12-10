@@ -10,6 +10,7 @@ import {
 import worker from '../../sample/cloudflare-worker-smtp/src/index'
 import { EdgeMailer } from '../../src/cloudflare'
 import { SmtpConnectionPool } from '../../src/smtp/pool'
+import { signDkimMessage } from '../../src/dkim'
 
 const message: EmailOptions = {
   from: 'sender@example.com',
@@ -266,6 +267,51 @@ describe('calendar safety and internationalization', () => {
     start: '20260908T090000Z',
     end: '20260908T100000Z',
   }
+  it.each([
+    { dtstamp: '20260908' },
+    { dtstamp: '' },
+    { dtstamp: '20260908T090000' },
+    { dtstamp: '20260229T090000Z' },
+    { dtstamp: '20260908T240000Z' },
+    { start: '20260908' },
+    { end: '20260909' },
+    { start: '20260908T100001Z' },
+    { start: '20260008T090000Z' },
+    { start: '20261308T090000Z' },
+    { start: '20260900T090000Z' },
+    { start: '20260431T090000Z' },
+    { start: '20260229T090000Z' },
+    { start: '19000229T090000Z' },
+    { start: '20260908T240000Z' },
+    { start: '20260908T096000Z' },
+    { start: '20260908T090061Z' },
+    { end: '20260931T100000Z' },
+    { start: '20260909', end: '20260908' },
+    { start: '20260229', end: '20260301' },
+  ])('rejects invalid calendar dates or intervals (%j)', override => {
+    expect(() => createIcsString({ ...event, ...override })).toThrow('Calendar')
+  })
+
+  it.each([
+    ['20240229', '20240301'],
+    ['20000229', '20000229'],
+    ['20260908', '20260908'],
+    ['20260908T090000Z', '20260908T090000Z'],
+    ['20261231T235960Z', '20270101T000000Z'],
+  ])(
+    'accepts valid dates, equality and leap seconds (%s to %s)',
+    (start, end) => {
+      expect(() =>
+        createIcsString({
+          ...event,
+          start,
+          end,
+          dtstamp: '20240229T235960Z',
+        }),
+      ).not.toThrow()
+    },
+  )
+
   it('encodes UTF-8 invites and folds on octet boundaries', () => {
     const attachment = createIcsAttachment(event)
     const data = new TextDecoder().decode(
@@ -304,6 +350,137 @@ describe('calendar safety and internationalization', () => {
     expect(data).toContain('DTSTART;VALUE=DATE:20260908')
     expect(data).toContain('DTEND;VALUE=DATE:20260909')
   })
+})
+
+// Independent verifier: intentionally does not import the signer's parsing or
+// canonicalization helpers. Operates only on the emitted wire-format message.
+async function verifyDkim(raw: string, publicKey: CryptoKey) {
+  const separator = raw.indexOf('\r\n\r\n')
+  const fields = raw
+    .slice(0, separator)
+    .split(/\r\n(?=[^ \t])/)
+    .map(field => {
+      const colon = field.indexOf(':')
+      return {
+        name: field.slice(0, colon).toLowerCase(),
+        value: field.slice(colon + 1),
+      }
+    })
+  const dkim = fields.find(field => field.name === 'dkim-signature')!
+  const tags = Object.fromEntries(
+    dkim.value
+      .replace(/\r\n/g, '')
+      .split(';')
+      .map(tag => {
+        const equals = tag.indexOf('=')
+        return [tag.slice(0, equals).trim(), tag.slice(equals + 1).trim()]
+      }),
+  )
+  const bodyLines = raw
+    .slice(separator + 4)
+    .split('\r\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').replace(/ +$/, ''))
+  while (bodyLines.at(-1) === '') bodyLines.pop()
+  const body = bodyLines.join('\r\n') + '\r\n'
+  const encoder = new TextEncoder()
+  const digest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', encoder.encode(body)),
+  )
+  const bodyHash = btoa(
+    Array.from(digest, byte => String.fromCharCode(byte)).join(''),
+  )
+  const canonicalHeader = (field: { name: string; value: string }) =>
+    `${field.name}:${field.value
+      .replace(/\r\n/g, '')
+      .replace(/[ \t]+/g, ' ')
+      .trim()}`
+  const available = [...fields]
+  const signed = tags.h.split(':').map((name: string) => {
+    const index = available.findLastIndex(field => field.name === name.trim())
+    return canonicalHeader(available.splice(index, 1)[0])
+  })
+  signed.push(
+    canonicalHeader({
+      ...dkim,
+      value: dkim.value.replace(/(^|;)([\r\n \t]*b=)[^;]*/, '$1$2'),
+    }),
+  )
+  const signature = Uint8Array.from(atob(tags.b.replace(/\s/g, '')), char =>
+    char.charCodeAt(0),
+  )
+  const signatureValid = await crypto.subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    publicKey,
+    signature,
+    encoder.encode(signed.join('\r\n')),
+  )
+  return { bodyHashValid: bodyHash === tags.bh, signatureValid }
+}
+
+describe('independent DKIM interoperability', () => {
+  it.each([2048, 4096])(
+    'verifies folded RSA-SHA256 signatures with %i-bit keys',
+    async modulusLength => {
+      const keyPair = await crypto.subtle.generateKey(
+        {
+          name: 'RSASSA-PKCS1-v1_5',
+          modulusLength,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: 'SHA-256',
+        },
+        true,
+        ['sign', 'verify'],
+      )
+      const der = new Uint8Array(
+        await crypto.subtle.exportKey('pkcs8', keyPair.privateKey),
+      )
+      const privateKey = `-----BEGIN PRIVATE KEY-----\n${btoa(Array.from(der, byte => String.fromCharCode(byte)).join(''))}\n-----END PRIVATE KEY-----`
+      const unsigned = new Email({
+        ...message,
+        from: { name: 'Dr. 张三 (北京, "VIP")', email: 'sender@example.com' },
+        subject: '你好😀'.repeat(40),
+        text: 'Hello 世界\nA line with  trailing whitespace  \n\n',
+        html: '<p>Hello 世界 😀</p>',
+        attachments: [{ filename: '发票 2026.pdf', content: 'eA==' }],
+      }).getMessageData()
+      expect(unsigned).toContain('?=\r\n =?UTF-8?Q?')
+      const signed = await signDkimMessage(unsigned, {
+        domainName: 'example.com',
+        keySelector: 'test',
+        privateKey,
+      })
+      const dkimHeader = signed.slice(0, signed.indexOf('\r\nMIME-Version:'))
+      expect(dkimHeader).toContain('\r\n b=')
+      for (const line of dkimHeader.split('\r\n'))
+        expect(line.length).toBeLessThanOrEqual(76)
+      expect(await verifyDkim(signed, keyPair.publicKey)).toEqual({
+        bodyHashValid: true,
+        signatureValid: true,
+      })
+      // Relaxed canonicalization tolerates insignificant folding and trailing WSP.
+      expect(
+        await verifyDkim(
+          signed
+            .replace('Subject: ', 'Subject:\t ')
+            .replace('Hello ', 'Hello\t\t'),
+          keyPair.publicKey,
+        ),
+      ).toEqual({ bodyHashValid: true, signatureValid: true })
+      expect(
+        await verifyDkim(signed.replace('Hello', 'Jello'), keyPair.publicKey),
+      ).toEqual({ bodyHashValid: false, signatureValid: true })
+      for (const modified of [
+        signed.replace('Subject:', 'Subject: tampered'),
+        signed.replace('<sender@example.com>', '<attacker@example.com>'),
+      ]) {
+        expect(await verifyDkim(modified, keyPair.publicKey)).toEqual({
+          bodyHashValid: true,
+          signatureValid: false,
+        })
+      }
+    },
+    30_000,
+  )
 })
 
 describe('Worker sample authorization', () => {

@@ -1,6 +1,239 @@
 import { describe, it, expect } from 'vitest'
 import { Email, type EmailOptions, encodeHeader } from '../../src/email'
-import { extract } from 'letterparser'
+import { extract, parse } from 'letterparser'
+
+describe('MIME interoperability', () => {
+  const message: EmailOptions = {
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Default subject',
+    text: 'Hello',
+  }
+
+  it.each([[], undefined, ''])(
+    'rejects missing primary recipients (%j)',
+    to => {
+      const email = new Email({ ...message, to } as EmailOptions)
+      expect(() => email.getMessageData()).toThrow(
+        'At least one recipient is required',
+      )
+    },
+  )
+
+  it('rejects an explicitly empty envelope recipient list, but allows omitted overrides', () => {
+    expect(() =>
+      new Email({ ...message, envelope: { to: [] } }).getMessageData(),
+    ).toThrow('At least one envelope recipient is required')
+    expect(() =>
+      new Email({ ...message, envelope: {} }).getMessageData(),
+    ).not.toThrow()
+  })
+
+  it.each(['lower', 'upper', 'mixed'])(
+    'normalizes singleton header keys (%s) without mutating caller input',
+    casing => {
+      const values: Record<string, string> = {
+        From: 'custom@example.com',
+        To: 'target@example.com',
+        CC: 'copy@example.com',
+        'Reply-To': 'reply@example.com',
+        Subject: 'Custom subject',
+        Date: 'Tue, 08 Sep 2026 09:00:00 GMT',
+        'Message-ID': '<custom@example.com>',
+        'In-Reply-To': '<parent@example.com>',
+        References: '<root@example.com>',
+      }
+      const headers = Object.fromEntries(
+        Object.entries(values).map(([key, value]) => [
+          casing === 'lower'
+            ? key.toLowerCase()
+            : casing === 'upper'
+              ? key.toUpperCase()
+              : key
+                  .split('')
+                  .map((char, index) =>
+                    index % 2 ? char.toUpperCase() : char.toLowerCase(),
+                  )
+                  .join(''),
+          value,
+        ]),
+      )
+      const original = { ...headers }
+      const email = new Email({
+        ...message,
+        headers,
+        cc: 'ignored@example.com',
+        reply: 'ignored@example.com',
+        messageId: '<ignored@example.com>',
+        inReplyTo: '<ignored@example.com>',
+        references: '<ignored@example.com>',
+      })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const data = email.getMessageData().split('\r\n\r\n')[0]
+        for (const [key, value] of Object.entries(values)) {
+          expect(data.match(new RegExp(`^${key}:`, 'gmi'))).toHaveLength(1)
+          expect(email.headers[key]).toBe(value)
+        }
+      }
+      expect(headers).toEqual(original)
+    },
+  )
+
+  it('resolves conflicting singleton spellings to the first caller value', () => {
+    const email = new Email({
+      ...message,
+      headers: {
+        subject: 'first',
+        Subject: 'second',
+        'message-id': '<first@example.com>',
+        'Message-ID': '<second@example.com>',
+      },
+    })
+    const data = email.getMessageData()
+    expect(data.match(/^Subject:/gm)).toHaveLength(1)
+    expect(email.headers.Subject).toBe('first')
+    expect(email.headers['Message-ID']).toBe('<first@example.com>')
+  })
+
+  it.each(['张三', 'Dr. 张三 (北京, "VIP")', '😀你好'.repeat(30)])(
+    'round-trips unquoted encoded display names (%s)',
+    name => {
+      const user = { name, email: 'person@example.com' }
+      const email = new Email({
+        ...message,
+        from: user,
+        to: user,
+        cc: user,
+        reply: user,
+      })
+      const data = email.getMessageData()
+      expect(data).not.toContain('"=?UTF-8?Q?')
+      const node = parse(data)
+      // letterparser 0.1.8's raw-message parser prematurely decodes commas
+      // before mailbox tokenization. Preserve encoded address headers at the
+      // parse/extract boundary to exercise its RFC 2047 mailbox decoder.
+      for (const key of ['From', 'To', 'CC', 'Reply-To']) {
+        const parserKey = key === 'CC' ? 'Cc' : key
+        node.headers[parserKey] = email.headers[key].replace(/\r\n /g, ' ')
+      }
+      const parsed = extract(node)
+      expect(extract(data).from).toMatchObject({ name, address: user.email })
+      for (const mailbox of [
+        parsed.from,
+        parsed.to?.[0],
+        parsed.cc?.[0],
+        parsed.replyTo?.[0],
+      ]) {
+        expect(mailbox).toMatchObject({ name, address: user.email })
+      }
+      expect(email.getMessageData()).toContain(email.headers.From)
+    },
+  )
+
+  it('uses phrase-safe Q bytes without changing the default unstructured rule', () => {
+    const punctuation = '().<>@,;:\\"[]?=_'
+    const encoded = encodeHeader(`张 ${punctuation}!*+-/AZaz09`, {
+      phrase: true,
+    })
+    const payload = encoded.replace(/=\?UTF-8\?Q\?|\?=|\r\n /g, '')
+    for (const char of punctuation) {
+      expect(payload).toContain(
+        `=${char.charCodeAt(0).toString(16).toUpperCase()}`,
+      )
+    }
+    expect(payload).toContain('_')
+    expect(payload).toContain('!*+-/AZaz09')
+    expect(encodeHeader('张 Dr. (VIP)')).toContain('Dr._(VIP)')
+    expect(encodeHeader('ASCII (unchanged)', { phrase: true })).toBe(
+      'ASCII (unchanged)',
+    )
+    expect(() =>
+      encodeHeader('张\r\nInjected: yes', { phrase: true }),
+    ).toThrow()
+  })
+
+  it('never splits UTF-8 codepoints between encoded-words', () => {
+    const input = '😀你éabc'.repeat(30)
+    const words = encodeHeader(input).split('\r\n ')
+    const decoded = words
+      .map(word => {
+        expect(word.length).toBeLessThanOrEqual(75)
+        const payload = word.slice(10, -2).replace(/_/g, ' ')
+        const bytes = payload
+          .match(/=[0-9A-F]{2}|[^=]/g)!
+          .map(token =>
+            token.startsWith('=')
+              ? parseInt(token.slice(1), 16)
+              : token.charCodeAt(0),
+          )
+        return new TextDecoder('utf-8', { fatal: true }).decode(
+          new Uint8Array(bytes),
+        )
+      })
+      .join('')
+    expect(decoded).toBe(input)
+  })
+
+  it.each([
+    '发票 2026.pdf',
+    '发票.pdf',
+    '发票 "Q1"; 100%?.pdf',
+    '发票😀'.repeat(120) + '.pdf',
+  ])('emits ASCII-only RFC 2231 attachment headers (%s)', filename => {
+    const data = new Email({
+      ...message,
+      attachments: [{ filename, content: 'eA==' }],
+    }).getMessageData()
+    const part = data.slice(data.indexOf('Content-Type: application/pdf;'))
+    const partHeaders = part.split('\r\n\r\n')[0]
+    expect(partHeaders).toMatch(/^Content-Type: application\/pdf;/)
+    expect(partHeaders).not.toMatch(/[^\x00-\x7F]/)
+    expect(partHeaders).toContain(
+      `Content-Description: ${encodeHeader(filename)}`,
+    )
+    for (const line of data.split('\r\n'))
+      expect(line.length).toBeLessThanOrEqual(998)
+    const params = (name: string) =>
+      [
+        ...data.matchAll(
+          new RegExp(`^    ${name}\\*(?:\\d+\\*)?=([^;\\r\\n]+)`, 'gm'),
+        ),
+      ]
+        .map(match => match[1])
+        .join('')
+    for (const name of ['name', 'filename']) {
+      const value = params(name)
+      expect(value).toMatch(
+        /^UTF-8''(?:[A-Za-z0-9!#$&+\-.^_`|~]|%[0-9A-F]{2})+$/,
+      )
+      expect(decodeURIComponent(value.slice(7))).toBe(filename)
+    }
+    if (filename === '发票 2026.pdf') {
+      expect(data).toContain(
+        'name="_ 2026.pdf";\r\n    name*=UTF-8\'\'%E5%8F%91%E7%A5%A8%202026.pdf',
+      )
+      expect(data).toContain('filename="_ 2026.pdf";\r\n    filename*=')
+    }
+    if (filename === '发票.pdf')
+      expect(data).toContain('filename="attachment.pdf"')
+    // Pinned letterparser 0.1.8 ignores RFC 2231 extended parameters; the
+    // independent percent-decoding above checks the actual Unicode filename.
+    expect(extract(data).attachments).toHaveLength(1)
+  })
+
+  it('continues rejecting caller-supplied folded headers and mutations of generated headers', () => {
+    expect(() =>
+      new Email({
+        ...message,
+        headers: { Subject: 'ok\r\n injected' },
+      }).getMessageData(),
+    ).toThrow()
+    const email = new Email({ ...message, subject: '你好'.repeat(50) })
+    email.getMessageData()
+    email.headers.Subject += '\r\nInjected: yes'
+    expect(() => email.getMessageData()).toThrow()
+  })
+})
 
 describe('Email', () => {
   describe('constructor', () => {
@@ -720,9 +953,19 @@ describe('encodeHeader', () => {
     it('should handle very long non-ASCII text', () => {
       const input = '你好'.repeat(50)
       const result = encodeHeader(input)
-      expect(result).toMatch(/^=\?UTF-8\?Q\?.*\?=$/)
-      // Note: RFC 2047 has length limits, but we don't enforce them yet
-      // In production, long headers should be split into multiple encoded-words
+      const words = result.split('\r\n ')
+      expect(words.length).toBeGreaterThan(1)
+      for (const word of words) {
+        expect(word).toMatch(/^=\?UTF-8\?Q\?[^?]+\?=$/)
+        expect(word.length).toBeLessThanOrEqual(75)
+      }
+      const data = new Email({
+        from: 'sender@example.com',
+        to: 'recipient@example.com',
+        subject: input,
+        text: 'Hello',
+      }).getMessageData()
+      expect(extract(data).subject).toBe(input)
     })
 
     it('should handle single character', () => {
@@ -881,7 +1124,10 @@ describe('encodeHeader', () => {
     it('should encode subject with date', () => {
       const input = '会议通知 - 2024年1月1日'
       const result = encodeHeader(input)
-      expect(result).toMatch(/^=\?UTF-8\?Q\?.*\?=$/)
+      for (const word of result.split('\r\n ')) {
+        expect(word).toMatch(/^=\?UTF-8\?Q\?[^?]+\?=$/)
+        expect(word.length).toBeLessThanOrEqual(75)
+      }
     })
 
     it('should encode subject with numbers and symbols', () => {

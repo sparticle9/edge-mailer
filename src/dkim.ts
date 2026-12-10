@@ -223,12 +223,13 @@ export async function signDkimMessage(
     header.name.trim().toLowerCase(),
   )
   const dkimHeaderValue =
-    `v=1; a=rsa-sha256; c=relaxed/relaxed; d=${dkim.domainName}; ` +
-    `s=${dkim.keySelector}; h=${signedHeaderNames.join(':')}; ` +
-    `bh=${bytesToBase64(bodyHash)}; b=`
+    `v=1; a=rsa-sha256; c=relaxed/relaxed;\r\n ` +
+    `d=${dkim.domainName};\r\n s=${dkim.keySelector};\r\n ` +
+    `h=${signedHeaderNames.join(':')};\r\n ` +
+    `bh=${bytesToBase64(bodyHash)};\r\n b=`
   const signingPayload = [
     ...signedHeaders.map(relaxedHeader),
-    `dkim-signature:${dkimHeaderValue}`,
+    relaxedHeader({ name: 'DKIM-Signature', value: dkimHeaderValue }),
   ].join('\r\n')
 
   const key = await crypto.subtle.importKey(
@@ -247,5 +248,8 @@ export async function signDkimMessage(
     cryptoBytes(signingPayload),
   )
 
-  return `DKIM-Signature: ${dkimHeaderValue}${bytesToBase64(signature)}\r\n${message}`
+  const foldedSignature = bytesToBase64(signature)
+    .match(/.{1,72}/g)!
+    .join('\r\n ')
+  return `DKIM-Signature: ${dkimHeaderValue}${foldedSignature}\r\n${message}`
 }
