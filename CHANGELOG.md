@@ -1,5 +1,35 @@
 # edge-mailer
 
+## 0.9.0
+
+- Add bounded streaming SMTP `DATA` composition for `ReadableStream<Uint8Array>`
+  and `Blob` attachments (`Email.streamMessageChunks()`,
+  `Email.streamSmtpDataChunks()`, `Email.estimateMessageSize()`,
+  `Email.hasStreamAttachment()`, and optional `EmailAttachment.size` hints),
+  with incremental 57-byte-stride `base64`, `7bit`, and `quoted-printable`
+  encoding plus byte-level CRLF normalization and RFC 5321 dot-stuffing.
+- Add developer-configurable hard size limits (`MailSizeLimits`,
+  `DEFAULT_MAIL_SIZE_LIMITS`, `MailSizeLimitError`, `resolveMailSizeLimits`) on
+  `EdgeMailerOptions` and `EmailStreamOptions`, enforcing bounded defaults
+  (10 MiB per attachment, 20 MiB total attachments, 25 MiB composed message,
+  50 attachments) and rejecting unbounded or contradictory configurations.
+- Enforce per-chunk `socketTimeoutMs` deadlines and `AbortSignal` cancellation
+  on both socket writes and attachment-stream reads during `DATA`; immediately
+  abort the TCP socket and cancel the source stream without sending the final
+  `.` terminator or `RSET` on mid-`DATA` overflow, timeout, or cancellation.
+- Reject single-pass `ReadableStream` attachments when local RSA DKIM signing is
+  configured (recommending provider-managed DKIM or bounded `Blob`/`Uint8Array`
+  within `limits`), and strictly validate base64 string attachment alphabet,
+  padding, and quartet structure before computing decoded byte counts.
+- Expose configurable deployment and sample size-limit env variables
+  (`SMTP_MAX_ATTACHMENT_BYTES`, `SMTP_MAX_TOTAL_ATTACHMENT_BYTES`,
+  `SMTP_MAX_MESSAGE_BYTES`, `SMTP_MAX_ATTACHMENTS`, `SAMPLE_MAX_BODY_BYTES`) in
+  `scripts/deploy/config.mjs`, `sample/http.ts`, and the Cloudflare/Deno SMTP
+  samples (including `413` enforcement on Cloudflare `/dry-run`).
+- Expand `scripts/check-package.mjs` external ESM/CJS TypeScript consumer checks
+  to cover streaming and size-limit exports, and update `test/tsconfig.json` for
+  strict test typechecking under `@cloudflare/vitest-plugin`.
+
 ## 0.8.7
 
 - Support `AbortSignal` cancellation across `SmtpConnectionPool` acquisition,

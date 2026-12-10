@@ -1,6 +1,6 @@
 {
   "name": "@sparticle9/edge-mailer",
-  "version": "0.8.7",
+  "version": "0.9.0",
   "exports": {
     ".": "./src/index.ts",
     "./cloudflare": "./src/cloudflare.ts",
