@@ -68,6 +68,155 @@ const options: EdgeMailerOptions = {
 }
 
 describe('SmtpConnectionPool lifecycle', () => {
+  function reusablePool(
+    connect?: (options: EdgeMailerOptions) => Promise<SmtpMailer>,
+    signal?: AbortSignal,
+  ) {
+    const mailer = {
+      send: vi.fn(async () => receipt),
+      close: vi.fn(async () => undefined),
+      isActive: vi.fn(() => true),
+    }
+    const factory = vi.fn<(options: EdgeMailerOptions) => Promise<SmtpMailer>>(
+      connect || (async () => mailer as unknown as SmtpMailer),
+    )
+    const pool = new SmtpConnectionPool<SmtpMailer>(
+      { ...options, signal, pool: { maxConnections: 1, idleTimeoutMs: 0 } },
+      factory,
+    )
+    return { pool, mailer, factory }
+  }
+
+  it.each(['call', 'pool'])(
+    'rejects a pre-aborted %s signal before connecting',
+    async scope => {
+      const controller = new AbortController()
+      controller.abort('cancelled')
+      const { pool, factory } = reusablePool(
+        undefined,
+        scope === 'pool' ? controller.signal : undefined,
+      )
+      await expect(
+        pool.send(email, scope === 'call' ? { signal: controller.signal } : {}),
+      ).rejects.toMatchObject({
+        message: 'SMTP operation aborted',
+        stage: 'connect',
+        cause: 'cancelled',
+        reason: 'aborted',
+        retryHint: 'do_not_retry',
+        nextAction: 'none',
+      })
+      expect(factory).not.toHaveBeenCalled()
+      await pool.close()
+    },
+  )
+
+  it('removes aborted queued waiters and reuses the connection for a healthy waiter', async () => {
+    const { pool, mailer, factory } = reusablePool()
+    const gate = deferred<SmtpSendReceipt>()
+    mailer.send.mockImplementationOnce(() => gate.promise)
+    const first = pool.send(email)
+    await flushMicrotasks()
+    const controller = new AbortController()
+    const remove = vi.spyOn(controller.signal, 'removeEventListener')
+    const cancelled = pool.send(email, { signal: controller.signal })
+    const healthy = pool.send(email)
+    controller.abort('queued cancellation')
+    await expect(cancelled).rejects.toMatchObject({
+      reason: 'aborted',
+      cause: 'queued cancellation',
+    })
+    expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+    gate.resolve(receipt)
+    await expect(first).resolves.toBe(receipt)
+    await expect(healthy).resolves.toBe(receipt)
+    expect(factory).toHaveBeenCalledTimes(1)
+    expect(mailer.send).toHaveBeenCalledTimes(2)
+    await pool.close()
+  })
+
+  it.each([false, true])(
+    'releases a late connection after caller cancellation (closed: %s)',
+    async closed => {
+      const gate = deferred<SmtpMailer>()
+      const { pool, mailer, factory } = reusablePool(() => gate.promise)
+      const controller = new AbortController()
+      const cancelled = pool.send(email, { signal: controller.signal })
+      controller.abort('connecting cancellation')
+      await expect(cancelled).rejects.toMatchObject({ reason: 'aborted' })
+      expect(factory.mock.calls[0][0].signal).toBeUndefined()
+      const healthy = closed ? pool.close() : pool.send(email)
+      gate.resolve(mailer as unknown as SmtpMailer)
+      await healthy
+      if (!closed) {
+        expect(mailer.send).toHaveBeenCalledTimes(1)
+        await expect(pool.send(email)).resolves.toBe(receipt)
+      }
+      await pool.close()
+      expect(mailer.close).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('removes queued abort listeners on successful acquisition and pool close', async () => {
+    const { pool, mailer } = reusablePool()
+    const gate = deferred<SmtpSendReceipt>()
+    mailer.send.mockImplementationOnce(() => gate.promise)
+    const first = pool.send(email)
+    await flushMicrotasks()
+    const controller = new AbortController()
+    const remove = vi.spyOn(controller.signal, 'removeEventListener')
+    const queued = pool.send(email, { signal: controller.signal })
+    gate.resolve(receipt)
+    await Promise.all([first, queued])
+    expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+
+    const secondGate = deferred<SmtpSendReceipt>()
+    mailer.send.mockImplementationOnce(() => secondGate.promise)
+    const busy = pool.send(email)
+    await flushMicrotasks()
+    remove.mockClear()
+    const rejected = pool.send(email, { signal: controller.signal })
+    const result = expect(rejected).rejects.toThrow(
+      'SMTP connection pool is closed',
+    )
+    await pool.close()
+    await result
+    expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+    secondGate.resolve(receipt)
+    await busy
+  })
+
+  it('checks cancellation before each batch message', async () => {
+    const controller = new AbortController()
+    const { pool, mailer } = reusablePool()
+    mailer.send.mockImplementationOnce(async () => {
+      controller.abort()
+      return receipt
+    })
+    await expect(
+      pool.sendMany([email, email], {
+        signal: controller.signal,
+        continueOnError: true,
+      }),
+    ).rejects.toMatchObject({ reason: 'aborted' })
+    expect(mailer.send).toHaveBeenCalledTimes(1)
+    await pool.close()
+  })
+
+  it('stops sendMany on abort even with continueOnError and no remaining messages', async () => {
+    const controller = new AbortController()
+    const { pool, mailer } = reusablePool(undefined, controller.signal)
+    mailer.send.mockImplementationOnce(async () => {
+      controller.abort()
+      throw new Error('cancelled send')
+    })
+    await expect(
+      pool.sendMany([email], { continueOnError: true }),
+    ).rejects.toThrow('cancelled send')
+    expect(mailer.send).toHaveBeenCalledTimes(1)
+    await pool.close()
+  })
+
   it('emits lightweight pool observation events', async () => {
     const events: MailObservationEvent[] = []
     const mailer = {

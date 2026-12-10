@@ -138,9 +138,11 @@ class FunctionalMailer extends SmtpMailer {
     const mailer = new FunctionalMailer(options)
     try {
       await mailer.initializeSmtpSession({ authenticate: false })
-      return mailer.capabilityProbe()
-    } finally {
       await mailer.close()
+      return mailer.capabilityProbe()
+    } catch (error) {
+      await mailer.abortConnection(error)
+      throw error
     }
   }
 }
@@ -281,6 +283,38 @@ afterEach(async () => {
 })
 
 describe('SmtpMailer functional SMTP server integration', () => {
+  it.each(['plain', 'login'] as const)(
+    'authenticates UTF-8 credentials with real %s AUTH',
+    async method => {
+      const username = '用户ä€😀'
+      const password = '密碼ä€😀'
+      const auths: string[] = []
+      const server = await startServer({
+        disabledCommands: ['STARTTLS'],
+        allowInsecureAuth: true,
+        authMethods: ['PLAIN', 'LOGIN'],
+        onAuth(auth, _session, callback) {
+          auths.push(auth.method)
+          if (auth.username === username && auth.password === password) {
+            callback(null, { user: username })
+          } else {
+            callback(new Error('Invalid UTF-8 credentials'))
+          }
+        },
+      })
+      const mailer = await FunctionalMailer.connect({
+        ...baseConfig(server.port),
+        credentials: { username, password },
+        authType: method === 'login' ? ['login', 'plain'] : ['plain', 'login'],
+      })
+      try {
+        expect(auths).toEqual([method.toUpperCase()])
+      } finally {
+        await mailer.close()
+      }
+    },
+  )
+
   it('sends through a real SMTP server with SIZE, 8BITMIME, SMTPUTF8, DSN, and PIPELINING', async () => {
     const server = await startServer({
       disabledCommands: ['STARTTLS'],
@@ -449,6 +483,42 @@ describe('SmtpMailer functional SMTP server integration', () => {
     })
     expect(server.state.auths).toEqual([])
     expect(server.state.messages).toEqual([])
+  })
+
+  it('aborts a failed capability probe without sending QUIT', async () => {
+    const commands: string[] = []
+    const logger = {
+      debug(data: unknown) {
+        if (
+          typeof data === 'object' &&
+          data !== null &&
+          'tnx' in data &&
+          data.tnx === 'command' &&
+          'command' in data &&
+          typeof data.command === 'string'
+        )
+          commands.push(data.command)
+      },
+      info() {},
+      warn() {},
+      error() {},
+      trace() {},
+      fatal() {},
+      level() {},
+    }
+    const server = await startServer({
+      disabledCommands: ['STARTTLS'],
+      logger,
+    })
+    await expect(
+      FunctionalMailer.probe({
+        ...baseConfig(server.port),
+        tlsPolicy: 'require-starttls',
+      }),
+    ).rejects.toMatchObject({ stage: 'starttls', reason: 'tls_failed' })
+    expect(commands).toContain('EHLO')
+    expect(commands).not.toContain('QUIT')
+    expect(server.state.auths).toEqual([])
   })
 
   it('fails initialization when STARTTLS is required but unavailable', async () => {

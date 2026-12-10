@@ -6,7 +6,7 @@ import type {
   SmtpPoolOptions,
   SmtpSendReceipt,
 } from './mailer.ts'
-import { SmtpMailer } from './mailer.ts'
+import { SMTPError, SmtpMailer } from './mailer.ts'
 import Logger from '../logger.ts'
 import {
   createObservationId,
@@ -26,6 +26,7 @@ type Waiter<TMailer extends SmtpMailer> = {
   resolve(client: PooledMailer<TMailer>): void
   reject(reason: unknown): void
   startedAt: number
+  signal?: AbortSignal
 }
 
 /** Bounded SMTP connection pool for reusing runtime mailer sessions. */
@@ -83,7 +84,8 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
     email: Parameters<TMailer['send']>[0],
     options: SendOptions = {},
   ): Promise<SmtpSendReceipt> {
-    const client = await this.acquire()
+    const signal = options.signal || this.options.signal
+    const client = await this.acquire(signal)
     try {
       const receipt = await client.mailer.send(email, options)
       client.messages++
@@ -102,14 +104,16 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
     options: BatchSendOptions = {},
   ): Promise<BatchSendResult> {
     const results: BatchSendResult = []
+    const signal = options.signal || this.options.signal
     for (const email of emails) {
+      this.throwIfAborted(signal)
       try {
         results.push({
           status: 'fulfilled',
-          value: await this.send(email, { signal: options.signal }),
+          value: await this.send(email, { signal }),
         })
       } catch (reason) {
-        if (!options.continueOnError) {
+        if (signal?.aborted || !options.continueOnError) {
           throw reason
         }
         results.push({ status: 'rejected', reason })
@@ -135,7 +139,8 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
     await this.waitForDrained()
   }
 
-  private async acquire(): Promise<PooledMailer<TMailer>> {
+  private async acquire(signal?: AbortSignal): Promise<PooledMailer<TMailer>> {
+    this.throwIfAborted(signal)
     if (this.closed) {
       throw new Error('SMTP connection pool is closed')
     }
@@ -156,7 +161,7 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
 
     if (this.totalConnections < this.maxConnections) {
       const startedAt = Date.now()
-      const client = await this.createBusyClient()
+      const client = await this.createForCaller(signal)
       const waitMs = durationSince(startedAt)
       if (this.hasObservation()) {
         this.emitPoolObservation('smtp.pool.acquire.completed', {
@@ -169,7 +174,25 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
 
     const startedAt = Date.now()
     return await new Promise<PooledMailer<TMailer>>((resolve, reject) => {
-      this.waitQueue.push({ resolve, reject, startedAt })
+      const cleanup = () => signal?.removeEventListener('abort', onAbort)
+      const waiter: Waiter<TMailer> = {
+        resolve: client => {
+          cleanup()
+          resolve(client)
+        },
+        reject: reason => {
+          cleanup()
+          reject(reason)
+        },
+        startedAt,
+        signal,
+      }
+      const onAbort = () => {
+        this.waitQueue = this.waitQueue.filter(queued => queued !== waiter)
+        waiter.reject(this.abortError(signal!))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.waitQueue.push(waiter)
     }).then(client => {
       const waitMs = durationSince(startedAt)
       if (this.hasObservation()) {
@@ -238,8 +261,60 @@ export class SmtpConnectionPool<TMailer extends SmtpMailer> {
       this.totalConnections < this.maxConnections
     ) {
       const waiter = this.waitQueue.shift()!
-      this.createBusyClient().then(waiter.resolve, waiter.reject)
+      this.createForCaller(waiter.signal).then(waiter.resolve, waiter.reject)
     }
+  }
+
+  private throwIfAborted(signal?: AbortSignal) {
+    if (signal?.aborted) {
+      throw this.abortError(signal)
+    }
+  }
+
+  private abortError(signal: AbortSignal) {
+    return new SMTPError('SMTP operation aborted', {
+      stage: 'connect',
+      cause: signal.reason,
+      reason: 'aborted',
+      retryHint: 'do_not_retry',
+      nextAction: 'none',
+    })
+  }
+
+  private createForCaller(
+    signal?: AbortSignal,
+  ): Promise<PooledMailer<TMailer>> {
+    this.throwIfAborted(signal)
+    const create = this.createBusyClient()
+    if (!signal) {
+      return create
+    }
+    return new Promise((resolve, reject) => {
+      let aborted = false
+      const onAbort = () => {
+        aborted = true
+        signal.removeEventListener('abort', onAbort)
+        reject(this.abortError(signal))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) {
+        onAbort()
+      }
+      create.then(
+        client => {
+          signal.removeEventListener('abort', onAbort)
+          if (aborted) {
+            void this.release(client)
+          } else {
+            resolve(client)
+          }
+        },
+        error => {
+          signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      )
+    })
   }
 
   private createBusyClient(): Promise<PooledMailer<TMailer>> {

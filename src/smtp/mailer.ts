@@ -401,6 +401,14 @@ function binaryStringToBytes(value: string) {
   return bytes
 }
 
+function utf8Base64(value: string): string {
+  let binary = ''
+  for (const byte of encode(value)) {
+    binary += String.fromCharCode(byte)
+  }
+  return btoa(binary)
+}
+
 function base64ToBytes(value: string) {
   return binaryStringToBytes(atob(value))
 }
@@ -641,13 +649,14 @@ export class SmtpMailer {
     options: BatchSendOptions = {},
   ): Promise<BatchSendResult> {
     const results: BatchSendResult = []
+    const signal = options.signal || this.signal
     for (const email of emails) {
-      this.throwIfAborted(options.signal || this.signal, 'send')
+      this.throwIfAborted(signal, 'send')
       try {
         const receipt = await this.send(email, { signal: options.signal })
         results.push({ status: 'fulfilled', value: receipt })
       } catch (reason) {
-        if (!options.continueOnError) {
+        if (signal?.aborted || !options.continueOnError) {
           throw reason
         }
         results.push({ status: 'rejected', reason })
@@ -658,10 +667,13 @@ export class SmtpMailer {
 
   /** Closes the SMTP socket and rejects any queued sends. */
   public async close(error?: Error) {
-    const closeError =
-      error || new SMTPError('EdgeMailer is shutting down', { stage: 'quit' })
+    const wasActive = this.active
+    const hadCloseError = Boolean(this.closeError)
     this.active = false
-    this.closeError = closeError
+    this.closeError =
+      error ||
+      this.closeError ||
+      new SMTPError('EdgeMailer is shutting down', { stage: 'quit' })
     this.logger.info(
       'EdgeMailer is closed',
       error ? redactSmtpResponse(error.message) : '',
@@ -671,7 +683,7 @@ export class SmtpMailer {
     }
     this.queuedSendRejects.clear()
 
-    if (!error) {
+    if (!error && wasActive && !hadCloseError) {
       try {
         await this.writeLine('QUIT')
         await this.readTimeout('quit', 'QUIT')
@@ -869,6 +881,15 @@ export class SmtpMailer {
           messageSize: prepared.size,
         },
       )
+
+      if (this.recipients(prepared.email).length === 0) {
+        throw new SMTPError('At least one recipient is required', {
+          stage: 'rcpt',
+          reason: 'recipient_rejected',
+          retryHint: 'do_not_retry',
+          nextAction: 'check_recipient',
+        })
+      }
 
       const envelopeStartedAt = Date.now()
       try {
@@ -1332,7 +1353,28 @@ export class SmtpMailer {
           response,
         })
       }
-      this.socket = await socket.startTls()
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
+      const timeoutError = new SMTPError('Timeout while upgrading STARTTLS', {
+        stage: 'starttls',
+        command,
+      })
+      try {
+        this.socket = await this.withAbort(
+          Promise.race([
+            Promise.resolve(socket.startTls()),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => {
+                void this.abortConnection(timeoutError)
+                reject(timeoutError)
+              }, this.socketTimeoutMs)
+            }),
+          ]),
+          this.signal,
+          'starttls',
+        )
+      } finally {
+        clearTimeout(timeoutId)
+      }
       // Plaintext bytes buffered before the upgrade cannot be TLS replies.
       this.responseBuffer = ''
       this.tlsMode = 'starttls'
@@ -1393,10 +1435,11 @@ export class SmtpMailer {
         for (const method of value.split(/\s+/)) {
           const normalized = method.toLowerCase()
           if (
-            normalized === 'plain' ||
-            normalized === 'login' ||
-            normalized === 'cram-md5' ||
-            normalized === 'xoauth2'
+            (normalized === 'plain' ||
+              normalized === 'login' ||
+              normalized === 'cram-md5' ||
+              normalized === 'xoauth2') &&
+            !this.authTypeSupported.includes(normalized)
           ) {
             this.authTypeSupported.push(normalized)
           }
@@ -1467,31 +1510,30 @@ export class SmtpMailer {
     const startedAt = Date.now()
     const credentials = this.credentials
     try {
-      if (
-        this.authTypeSupported.includes('xoauth2') &&
-        this.authType.includes('xoauth2') &&
-        isXOAuth2Credentials(credentials)
-      ) {
-        await this.authWithXOAuth2(credentials)
-      } else if (
-        this.authTypeSupported.includes('plain') &&
-        this.authType.includes('plain') &&
-        isPasswordCredentials(credentials)
-      ) {
-        await this.authWithPlain(credentials)
-      } else if (
-        this.authTypeSupported.includes('login') &&
-        this.authType.includes('login') &&
-        isPasswordCredentials(credentials)
-      ) {
-        await this.authWithLogin(credentials)
-      } else if (
-        this.authTypeSupported.includes('cram-md5') &&
-        this.authType.includes('cram-md5') &&
-        isPasswordCredentials(credentials)
-      ) {
-        await this.authWithCramMD5(credentials)
-      } else {
+      let authenticated = false
+      for (const method of this.authType) {
+        if (!this.authTypeSupported.includes(method)) {
+          continue
+        }
+        if (method === 'xoauth2' && isXOAuth2Credentials(credentials)) {
+          await this.authWithXOAuth2(credentials)
+        } else if (isPasswordCredentials(credentials)) {
+          if (method === 'plain') {
+            await this.authWithPlain(credentials)
+          } else if (method === 'login') {
+            await this.authWithLogin(credentials)
+          } else if (method === 'cram-md5') {
+            await this.authWithCramMD5(credentials)
+          } else {
+            continue
+          }
+        } else {
+          continue
+        }
+        authenticated = true
+        break
+      }
+      if (!authenticated) {
         throw new SMTPError('No supported auth method found.', {
           stage: 'auth',
         })
@@ -1542,7 +1584,7 @@ export class SmtpMailer {
   }
 
   private async authWithPlain(credentials: PasswordCredentials) {
-    const command = `AUTH PLAIN ${btoa(
+    const command = `AUTH PLAIN ${utf8Base64(
       `\u0000${credentials.username}\u0000${credentials.password}`,
     )}`
     await this.writeLine(command)
@@ -1567,7 +1609,7 @@ export class SmtpMailer {
       })
     }
 
-    const usernameBase64 = btoa(credentials.username)
+    const usernameBase64 = utf8Base64(credentials.username)
     await this.writeLine(usernameBase64, 'AUTH LOGIN username <redacted>')
     const userResponse = await this.readTimeout('auth', 'AUTH LOGIN username')
     if (!userResponse.startsWith('3')) {
@@ -1578,7 +1620,7 @@ export class SmtpMailer {
       })
     }
 
-    const passwordBase64 = btoa(credentials.password)
+    const passwordBase64 = utf8Base64(credentials.password)
     await this.writeLine(passwordBase64, 'AUTH LOGIN password <redacted>')
     const authResult = await this.readTimeout('auth', 'AUTH LOGIN password')
     if (!authResult.startsWith('2')) {
@@ -1620,7 +1662,7 @@ export class SmtpMailer {
     const challengeSolved = hmacMd5Hex(encode(credentials.password), challenge)
 
     await this.writeLine(
-      btoa(`${credentials.username} ${challengeSolved}`),
+      utf8Base64(`${credentials.username} ${challengeSolved}`),
       'AUTH CRAM-MD5 <redacted>',
     )
     const authResult = await this.readTimeout('auth', command)
@@ -1635,7 +1677,7 @@ export class SmtpMailer {
 
   private async authWithXOAuth2(credentials: XOAuth2Credentials) {
     const accessToken = await this.resolveXOAuth2AccessToken(credentials)
-    const command = `AUTH XOAUTH2 ${btoa(
+    const command = `AUTH XOAUTH2 ${utf8Base64(
       `user=${credentials.username}\u0001auth=Bearer ${accessToken}\u0001\u0001`,
     )}`
     await this.writeLine(command)
@@ -1659,10 +1701,36 @@ export class SmtpMailer {
   private async resolveXOAuth2AccessToken(
     credentials: XOAuth2Credentials,
   ): Promise<string> {
-    const token =
-      typeof credentials.accessToken === 'function'
-        ? await credentials.accessToken()
-        : credentials.accessToken
+    let token: string
+    if (typeof credentials.accessToken === 'function') {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
+      const timeoutError = new SMTPError(
+        'Timeout while resolving XOAUTH2 access token',
+        {
+          stage: 'auth',
+          command: 'AUTH XOAUTH2',
+        },
+      )
+      try {
+        token = await this.withAbort(
+          Promise.race([
+            Promise.resolve(credentials.accessToken()),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => {
+                void this.abortConnection(timeoutError)
+                reject(timeoutError)
+              }, this.responseTimeoutMs)
+            }),
+          ]),
+          this.signal,
+          'auth',
+        )
+      } finally {
+        clearTimeout(timeoutId)
+      }
+    } else {
+      token = credentials.accessToken
+    }
     const accessToken = token.trim()
     if (!accessToken) {
       throw new SMTPError('Missing XOAUTH2 access token', {

@@ -228,6 +228,105 @@ function standardMessage(overrides: Partial<EmailOptions> = {}): EmailOptions {
 }
 
 Deno.test(
+  'DenoMailer sends QUIT only after a successful capability probe',
+  async () => {
+    const commands: string[] = []
+    const logger = {
+      debug(data: unknown) {
+        if (
+          typeof data === 'object' &&
+          data !== null &&
+          'tnx' in data &&
+          data.tnx === 'command' &&
+          'command' in data &&
+          typeof data.command === 'string'
+        )
+          commands.push(data.command)
+      },
+      info() {},
+      warn() {},
+      error() {},
+      trace() {},
+      fatal() {},
+      level() {},
+    }
+    const server = await startServer({
+      logger,
+    })
+    try {
+      for (const fail of [false, true]) {
+        commands.length = 0
+        const probe = DenoMailer.probe({
+          ...baseConfig(server.port),
+          tlsPolicy: fail ? 'require-starttls' : 'opportunistic',
+        })
+        if (fail) {
+          let error: unknown
+          try {
+            await probe
+          } catch (reason) {
+            error = reason
+          }
+          assert(
+            error instanceof SMTPError && error.stage === 'starttls',
+            'probe should reject the missing required STARTTLS',
+          )
+          assert(
+            !commands.includes('QUIT'),
+            'failed probe must abort without QUIT',
+          )
+        } else {
+          const result = await probe
+          assertEquals(result.auth.mechanisms, ['plain', 'login', 'cram-md5'])
+          assert(commands.includes('QUIT'), 'successful probe must send QUIT')
+        }
+        assert(commands.includes('EHLO'), 'probe must reach EHLO')
+      }
+      assertEquals(server.state.auths, [])
+    } finally {
+      await server.close()
+    }
+  },
+)
+
+for (const method of ['plain', 'login'] as const) {
+  Deno.test(
+    `DenoMailer authenticates UTF-8 credentials using ${method} in caller priority order`,
+    async () => {
+      const username = '用户ä€😀'
+      const password = '密碼ä€😀'
+      const auths: string[] = []
+      const server = await startServer({
+        authMethods: ['PLAIN', 'LOGIN'],
+        onAuth(auth, _session, callback) {
+          auths.push(auth.method)
+          if (auth.username === username && auth.password === password) {
+            callback(null, { user: username })
+          } else {
+            callback(new Error('Invalid UTF-8 credentials'))
+          }
+        },
+      })
+      try {
+        const mailer = await DenoMailer.connect({
+          ...baseConfig(server.port),
+          credentials: { username, password },
+          authType:
+            method === 'login' ? ['login', 'plain'] : ['plain', 'login'],
+        })
+        try {
+          assertEquals(auths, [method.toUpperCase()])
+        } finally {
+          await mailer.close()
+        }
+      } finally {
+        await server.close()
+      }
+    },
+  )
+}
+
+Deno.test(
   'DenoMailer sends standard text, html, headers, recipients, and attachments through a real SMTP server',
   async () => {
     const server = await startServer()

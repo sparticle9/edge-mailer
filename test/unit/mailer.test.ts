@@ -68,6 +68,218 @@ describe('EdgeMailer', () => {
     ;(connect as any).mockReturnValue(mockSocket)
   })
 
+  describe('hardening regressions', () => {
+    const config = {
+      host: 'smtp.example.com',
+      port: 587,
+      tlsPolicy: 'opportunistic' as const,
+      logLevel: LogLevel.NONE,
+      responseTimeoutMs: 50,
+      socketTimeoutMs: 50,
+    }
+    const reply = (value: string) => ({
+      value: new TextEncoder().encode(value + '\r\n'),
+    })
+    const message = {
+      from: 'sender@example.com',
+      to: 'recipient@example.com',
+      subject: 'test',
+      text: 'test',
+    }
+    const greet = (capabilities = '250 HELP') => {
+      mockReader.read
+        .mockResolvedValueOnce(reply('220 ready'))
+        .mockResolvedValueOnce(reply(capabilities))
+    }
+
+    it.each(['plain', 'login'] as const)(
+      'encodes UTF-8 %s credentials and honors caller order',
+      async method => {
+        greet(
+          '250-smtp.example.com\r\n250-AUTH PLAIN LOGIN\r\n250 AUTH=PLAIN LOGIN',
+        )
+        if (method === 'login') {
+          mockReader.read
+            .mockResolvedValueOnce(reply('334 username'))
+            .mockResolvedValueOnce(reply('334 password'))
+        }
+        mockReader.read
+          .mockResolvedValueOnce(reply('235 authenticated'))
+          .mockResolvedValueOnce(reply('221 bye'))
+        const username = '用户ä€😀'
+        const password = '密碼ä€😀'
+        const mailer = await EdgeMailer.connect({
+          ...config,
+          credentials: { username, password },
+          authType:
+            method === 'login' ? ['login', 'plain'] : ['plain', 'login'],
+        })
+        expect(mailer.capabilityProbe().auth.mechanisms).toEqual([
+          'plain',
+          'login',
+        ])
+        expect(mailer.capabilityProbe().capabilities).toEqual([
+          'AUTH PLAIN LOGIN',
+        ])
+        if (method === 'plain') {
+          expect(writtenLines()).toContain(
+            `AUTH PLAIN ${base64(`\u0000${username}\u0000${password}`)}\r\n`,
+          )
+        } else {
+          expect(writtenLines()).toContain('AUTH LOGIN\r\n')
+          expect(writtenLines()).toContain(base64(username) + '\r\n')
+          expect(writtenLines()).toContain(base64(password) + '\r\n')
+          expect(
+            writtenLines().some(line => line.startsWith('AUTH PLAIN')),
+          ).toBe(false)
+        }
+        await mailer.close()
+        await mailer.close()
+        expect(writtenLines().filter(line => line === 'QUIT\r\n')).toHaveLength(
+          1,
+        )
+      },
+    )
+
+    it.each(['timeout', 'abort'] as const)(
+      'bounds STARTTLS upgrade by %s',
+      async mode => {
+        const controller = new AbortController()
+        greet('250-smtp.example.com\r\n250 STARTTLS')
+        mockReader.read.mockResolvedValueOnce(reply('220 upgrade'))
+        mockSocket.startTls.mockImplementation(() => {
+          if (mode === 'abort')
+            queueMicrotask(() => controller.abort('stop TLS'))
+          return new Promise(() => {})
+        })
+        await expect(
+          EdgeMailer.connect({ ...config, signal: controller.signal }),
+        ).rejects.toMatchObject({
+          stage: 'starttls',
+          ...(mode === 'timeout'
+            ? {
+                message: 'Timeout while upgrading STARTTLS',
+                command: 'STARTTLS',
+              }
+            : { reason: 'aborted', cause: 'stop TLS' }),
+        })
+        expect(mockSocket.close).toHaveBeenCalled()
+        expect(writtenLines()).not.toContain('QUIT\r\n')
+      },
+    )
+
+    it.each(['timeout', 'abort'] as const)(
+      'bounds asynchronous XOAUTH2 token resolution by %s',
+      async mode => {
+        const controller = new AbortController()
+        greet('250 AUTH XOAUTH2')
+        const accessToken = vi.fn(() => {
+          if (mode === 'abort')
+            queueMicrotask(() => controller.abort('stop token'))
+          return new Promise<string>(() => {})
+        })
+        await expect(
+          EdgeMailer.connect({
+            ...config,
+            signal: controller.signal,
+            credentials: { username: 'test', accessToken },
+          }),
+        ).rejects.toMatchObject({
+          stage: 'auth',
+          ...(mode === 'timeout'
+            ? {
+                message: 'Timeout while resolving XOAUTH2 access token',
+                command: 'AUTH XOAUTH2',
+              }
+            : { reason: 'aborted', cause: 'stop token' }),
+        })
+        expect(accessToken).toHaveBeenCalledOnce()
+        expect(mockSocket.close).toHaveBeenCalled()
+        expect(writtenLines()).not.toContain('QUIT\r\n')
+      },
+    )
+
+    it('deduplicates probe AUTH capabilities and sends QUIT on success', async () => {
+      greet(
+        '250-smtp.example.com\r\n250-AUTH PLAIN LOGIN\r\n250 AUTH=PLAIN LOGIN',
+      )
+      mockReader.read.mockResolvedValueOnce(reply('221 bye'))
+      const probe = await EdgeMailer.probe(config)
+      expect(probe.auth.mechanisms).toEqual(['plain', 'login'])
+      expect(probe.capabilities).toEqual(['AUTH PLAIN LOGIN'])
+      expect(writtenLines()).toContain('QUIT\r\n')
+      expect(mockSocket.close).toHaveBeenCalled()
+    })
+
+    it('aborts a failed probe without QUIT', async () => {
+      mockReader.read.mockResolvedValueOnce(reply('554 unavailable'))
+      await expect(EdgeMailer.probe(config)).rejects.toMatchObject({
+        stage: 'greet',
+      })
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(writtenLines()).not.toContain('QUIT\r\n')
+    })
+
+    it.each(['timeout', 'abort'] as const)(
+      'skips QUIT when closing after send %s',
+      async mode => {
+        greet()
+        const mailer = await EdgeMailer.connect(config)
+        const controller = new AbortController()
+        mockReader.read.mockImplementation(() => {
+          if (mode === 'abort') queueMicrotask(() => controller.abort())
+          return new Promise(() => {})
+        })
+        await expect(
+          mailer.send(message, { signal: controller.signal }),
+        ).rejects.toBeInstanceOf(SMTPError)
+        await mailer.close()
+        expect(mockSocket.close).toHaveBeenCalled()
+        expect(writtenLines()).not.toContain('QUIT\r\n')
+      },
+    )
+
+    it('does not swallow a last-message abort with continueOnError', async () => {
+      greet()
+      const controller = new AbortController()
+      const mailer = await EdgeMailer.connect(config)
+      vi.spyOn(mailer, 'send').mockImplementation(async () => {
+        controller.abort()
+        throw new Error('cancelled last message')
+      })
+      await expect(
+        mailer.sendMany([message], {
+          signal: controller.signal,
+          continueOnError: true,
+        }),
+      ).rejects.toThrow('cancelled last message')
+      await mailer.close(new Error('test cleanup'))
+    })
+
+    it.each([false, 'auto'] as const)(
+      'rejects an empty envelope before MAIL with pipelining %s',
+      async pipelining => {
+        greet('250 PIPELINING')
+        const mailer = await EdgeMailer.connect({ ...config, pipelining })
+        mockReader.read
+          .mockResolvedValueOnce(reply('250 reset'))
+          .mockResolvedValueOnce(reply('221 bye'))
+        await expect(
+          mailer.send({ ...message, envelope: { to: [] } }),
+        ).rejects.toMatchObject({
+          stage: 'rcpt',
+          reason: 'recipient_rejected',
+          retryHint: 'do_not_retry',
+          nextAction: 'check_recipient',
+        })
+        expect(writtenLines().some(line => line.startsWith('MAIL FROM'))).toBe(
+          false,
+        )
+        await mailer.close()
+      },
+    )
+  })
+
   describe('connection', () => {
     it('should connect to SMTP server successfully', async () => {
       // Mock successful connection sequence

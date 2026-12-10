@@ -61,9 +61,11 @@ export class EdgeMailer extends SmtpMailer {
     const mailer = new EdgeMailer(options)
     try {
       await mailer.initializeSmtpSession({ authenticate: false })
-      return mailer.capabilityProbe()
-    } finally {
       await mailer.close()
+      return mailer.capabilityProbe()
+    } catch (error) {
+      await mailer.abortConnection(error)
+      throw error
     }
   }
 

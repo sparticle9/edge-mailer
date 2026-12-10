@@ -131,9 +131,11 @@ export class DenoMailer extends SmtpMailer {
     const mailer = new DenoMailer(options)
     try {
       await mailer.initializeSmtpSession({ authenticate: false })
-      return mailer.capabilityProbe()
-    } finally {
       await mailer.close()
+      return mailer.capabilityProbe()
+    } catch (error) {
+      await mailer.abortConnection(error)
+      throw error
     }
   }
 
