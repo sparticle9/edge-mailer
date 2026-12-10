@@ -22,12 +22,22 @@ is still prerelease, and security fixes can tighten previously accepted input.
   addresses. Header values must be single-line strings. This prevents protocol
   injection but does not validate recipient ownership or sanitize HTML content.
 - HTTP samples deny protected requests when `SAMPLE_SEND_TOKEN` is absent and
-  limit JSON request bodies to 1 MiB. They are server-to-server demonstration
+  limit JSON request bodies to 1 MiB by default (`SAMPLE_MAX_BODY_BYTES` can
+  configure a positive-safe-integer byte ceiling). They are server-to-server demonstration
   apps. Add tenant authorization, recipient policy, rate limits and abuse
   controls for a public product. A token holder can submit arbitrary recipients.
-- MIME composition buffers the message in memory. Apply attachment and message
-  limits before accepting uploads; use links for large assets. The advertised
-  SMTP SIZE limit is checked after composition, so it is not a memory limit.
+- Bounded streaming MIME composition reads `ReadableStream` and `Blob`
+  attachments incrementally through fixed-size chunks with hard `MailSizeLimits`:
+  10 MiB per attachment, 20 MiB total attachment bytes, 25 MiB composed message
+  bytes, and 50 attachments by default. Developers can configure `limits` (or
+  `SMTP_MAX_*` in the samples); unlimited streams are intentionally disallowed.
+  Mid-stream overflow cancels the source reader and aborts the socket without
+  sending the final `.` terminator. Local RSA DKIM signing buffers the message
+  within `limits` to hash the body before emitting headers; it rejects single-pass
+  `ReadableStream` attachments. Use provider-managed DKIM for streams, or bounded
+  `Blob` / `Uint8Array` content for local signing. Apply upload and concurrency
+  policies too; use links for assets beyond your limits. The relay's advertised
+  SMTP SIZE limit does not replace these application-side bounds.
 - An SMTP receipt proves server acceptance. It does not prove inbox delivery.
   `delivery_unknown` means a final reply was not obtained after body submission;
   reconcile the attempt before retrying to avoid duplicate mail.

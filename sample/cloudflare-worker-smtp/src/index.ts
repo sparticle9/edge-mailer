@@ -8,7 +8,12 @@ import {
   type EmailOptions,
   type MailObservationEvent,
 } from '../../../src/cloudflare'
-import { isSampleAuthorized, readSampleBody } from '../../http.ts'
+import {
+  isSampleAuthorized,
+  readSampleBody,
+  sampleMailLimits,
+  samplePositiveInteger,
+} from '../../http.ts'
 
 type Env = {
   SMTP_HOST?: string
@@ -28,6 +33,11 @@ type Env = {
   SMTP_POOL_MAX_CONNECTIONS?: string
   SMTP_POOL_MAX_MESSAGES_PER_CONNECTION?: string
   SMTP_POOL_IDLE_TIMEOUT_MS?: string
+  SMTP_MAX_ATTACHMENT_BYTES?: string
+  SMTP_MAX_TOTAL_ATTACHMENT_BYTES?: string
+  SMTP_MAX_MESSAGE_BYTES?: string
+  SMTP_MAX_ATTACHMENTS?: string
+  SAMPLE_MAX_BODY_BYTES?: string
   SAMPLE_SEND_TOKEN?: string
   SMTP_TLS_POLICY?: EdgeMailerOptions['tlsPolicy']
 }
@@ -103,6 +113,7 @@ function smtpConfig(env: Env): EdgeMailerOptions {
         },
     authType: authTypes(env.SMTP_AUTH_TYPE),
     dkim: dkimConfig(env),
+    ...sampleMailLimits(key => env[key as keyof Env]),
     pool: {
       maxConnections: Number(env.SMTP_POOL_MAX_CONNECTIONS || 1),
       maxMessagesPerConnection: Number(
@@ -174,7 +185,20 @@ export default {
       if (!authorized(request, env)) {
         return Response.json({ error: 'Unauthorized' }, { status: 401 })
       }
-      const config = smtpConfig(env)
+      let config: EdgeMailerOptions
+      try {
+        config = smtpConfig(env)
+      } catch (error) {
+        return Response.json(
+          {
+            error:
+              error instanceof Error
+                ? error.message
+                : 'Invalid SMTP configuration',
+          },
+          { status: 400 },
+        )
+      }
       config.signal = request.signal
       const capabilities = await EdgeMailer.probe(config)
       return Response.json({ ok: true, capabilities })
@@ -186,10 +210,21 @@ export default {
       }
       let body: Partial<EmailOptions>
       try {
-        body = await readSampleBody(request)
-      } catch {
+        const maxBodyBytes =
+          samplePositiveInteger(
+            env.SAMPLE_MAX_BODY_BYTES,
+            'SAMPLE_MAX_BODY_BYTES',
+          ) ?? 1_048_576
+        sampleMailLimits(key => env[key as keyof Env])
+        body = await readSampleBody(request, maxBodyBytes)
+      } catch (error) {
         return Response.json(
-          { error: 'Expected a JSON object of at most 1 MiB' },
+          {
+            error:
+              error instanceof Error
+                ? error.message
+                : 'Invalid request body or size limits',
+          },
           { status: 400 },
         )
       }
@@ -218,17 +253,28 @@ export default {
     let body: Partial<EmailOptions> & {
       captureObservation?: boolean
     }
+    let config: EdgeMailerOptions
     try {
-      body = await readSampleBody(request)
-    } catch {
+      const maxBodyBytes =
+        samplePositiveInteger(
+          env.SAMPLE_MAX_BODY_BYTES,
+          'SAMPLE_MAX_BODY_BYTES',
+        ) ?? 1_048_576
+      body = await readSampleBody(request, maxBodyBytes)
+      config = smtpConfig(env)
+    } catch (error) {
       return Response.json(
-        { error: 'Expected a JSON object of at most 1 MiB' },
+        {
+          error:
+            error instanceof Error
+              ? error.message
+              : 'Invalid request body or SMTP configuration',
+        },
         { status: 400 },
       )
     }
     const email = sampleEmail(env, body)
     const observationEvents: MailObservationEvent[] = []
-    const config = smtpConfig(env)
     config.signal = request.signal
     if (body.captureObservation) {
       config.observation = {

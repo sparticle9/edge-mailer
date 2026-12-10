@@ -356,7 +356,10 @@ are valid, but avoid double-signing unless you intentionally need both Edge
 Mailer and the provider to sign.
 
 Edge Mailer signs with RSA-SHA256 and folds long `DKIM-Signature` headers for
-SMTP line-length compliance.
+SMTP line-length compliance. Local signing hashes the body before headers and
+buffers the message within `limits`; single-pass `ReadableStream` attachments
+are rejected. Use provider-managed DKIM for streamed attachments, or pass bounded
+`Blob` / `Uint8Array` content for local signing.
 
 The default signed header list is `from`, `to`, `subject`, `date`,
 `message-id`, `mime-version`, and `content-type`; override it with
@@ -369,9 +372,10 @@ are encoded as RFC 2047 UTF-8 encoded-words. Non-ASCII attachment filenames use
 RFC 2231 UTF-8 parameters. Pass the original Unicode strings, not pre-encoded
 header fragments.
 
-MIME messages and base64 attachments are composed in memory before SMTP `DATA`;
-`ReadableStream` composition is not implemented. Keep attachments small and
-use signed download links for large files.
+SMTP `DATA` composition streams incrementally, with hard `MailSizeLimits` on
+attachment bytes, total attachment bytes, composed message bytes, and attachment
+count. Streaming is never unlimited. Use signed download links for assets beyond
+your configured limits.
 
 Attachments from strings default to the previous base64-string behavior:
 
@@ -446,6 +450,82 @@ await EdgeMailer.send(config, {
 })
 ```
 
+## Bounded Streaming Attachments (`ReadableStream` / R2)
+
+Pass an object-storage body directly; no `arrayBuffer()` or whole-file base64
+conversion is needed. Here `config` is your server-side SMTP configuration and
+`env.REPORTS` is an R2 bucket binding. Use provider-managed DKIM for this path:
+
+```ts
+import {
+  EdgeMailer,
+  MailSizeLimitError,
+  SMTPError,
+} from 'edge-mailer/cloudflare'
+
+const r2Object = await env.REPORTS.get('report.pdf')
+if (!r2Object) throw new Error('Report not found')
+
+const pool = EdgeMailer.createPool({
+  ...config,
+  dkim: undefined, // Provider signs; do not locally sign single-pass streams.
+  limits: {
+    maxAttachmentBytes: 10_485_760,
+    maxTotalAttachmentBytes: 20_971_520,
+    maxMessageBytes: 26_214_400,
+    maxAttachments: 50,
+  },
+})
+try {
+  await pool.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.net',
+    subject: 'Your report',
+    text: 'Your report is attached.',
+    attachments: [
+      {
+        filename: 'report.pdf',
+        content: r2Object.body, // ReadableStream<Uint8Array>
+        size: r2Object.size, // Optional raw-byte hint, not a bypass of hard limits.
+        mimeType: 'application/pdf',
+      },
+    ],
+  })
+} catch (error) {
+  const sizeError =
+    error instanceof MailSizeLimitError
+      ? error
+      : error instanceof SMTPError && error.cause instanceof MailSizeLimitError
+        ? error.cause
+        : undefined
+  if (sizeError) {
+    console.error('Attachment/message rejected', sizeError.limit, sizeError.max)
+  } else if (error instanceof SMTPError) {
+    // Reconcile delivery_unknown with the relay before considering a retry.
+    console.error(error.reason, error.retryHint, error.nextAction)
+  }
+  throw error // No blind retry: streams are single-pass.
+} finally {
+  await pool.close()
+}
+```
+
+The shown values are the safe defaults: 10 MiB / 20 MiB / 25 MiB / 50.
+All configured limits must be positive safe integers. Omitted tighter limits
+clamp to lower caller-specified bounds; explicit contradictions throw. Attachment
+limits count raw/decoded bytes; `maxMessageBytes` counts composed MIME bytes
+before dot-stuffing, including headers and base64 expansion. A `size` hint can
+allow early rejection, but actual streamed bytes are always bounded. Mid-stream
+overflow cancels the source reader and aborts the socket without sending the final
+`.` terminator. Reopen the object to obtain a fresh stream for any deliberate retry.
+
+Local RSA DKIM requires a body hash before headers and rejects single-pass
+`ReadableStream` content. Leave `config.dkim` unset for provider-managed DKIM,
+or use bounded `Blob` / `Uint8Array` content within `limits` for local signing.
+The SMTP HTTP samples expose equivalent `SMTP_MAX_*` env overrides, plus the
+independent `SAMPLE_MAX_BODY_BYTES` JSON request ceiling (1 MiB by default).
+JSON cannot carry a live `ReadableStream`; integrate R2 in server-side code.
+
 ## SMTP Feature Mapping
 
 The client uses server-advertised EHLO capabilities and only sends extension
@@ -466,7 +546,8 @@ Supported SMTP features:
 - DKIM signing before `DATA`
 - Multipart alternative, related, and mixed MIME composition
 - Attachments from base64 strings, raw bytes, or `Blob` content with `base64`,
-  `7bit`, and `quoted-printable` transfer encodings
+  `7bit`, and `quoted-printable` transfer encodings; bounded `ReadableStream`
+  attachments with incremental base64 encoding
 
 ## Envelope Options
 
@@ -492,9 +573,11 @@ await EdgeMailer.send(config, {
 ```
 
 `envelope.size` can be supplied when an upstream system already knows the DATA
-size before dot-stuffing and the final SMTP terminator. Otherwise the client
-computes `SIZE` from the MIME message. The computed size is checked against the
-server limit even when an override is supplied.
+size before dot-stuffing and the final SMTP terminator. For known-size content,
+the client estimates MIME size before DATA and checks the relay's advertised
+limit. Unsized streams cannot supply an exact pre-DATA `SIZE`; hard application
+`limits` still apply to actual composed bytes while streaming. A size hint or
+`envelope.size` override never disables those limits.
 
 ## DSN Options
 

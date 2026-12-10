@@ -56,6 +56,31 @@ key matching `DKIM_PRIVATE_KEY` at
 
 This sample owns `deno.json`; the package root intentionally does not.
 
+### Optional size limits
+
+| Parameter                         | Default             | Meaning                                                              |
+| --------------------------------- | ------------------- | -------------------------------------------------------------------- |
+| `SMTP_MAX_ATTACHMENT_BYTES`       | `10485760` (10 MiB) | Raw/decoded bytes per attachment                                     |
+| `SMTP_MAX_TOTAL_ATTACHMENT_BYTES` | `20971520` (20 MiB) | Combined raw/decoded attachment bytes                                |
+| `SMTP_MAX_MESSAGE_BYTES`          | `26214400` (25 MiB) | Composed MIME bytes, including base64 expansion, before dot-stuffing |
+| `SMTP_MAX_ATTACHMENTS`            | `50`                | Attachment count                                                     |
+| `SAMPLE_MAX_BODY_BYTES`           | `1048576` (1 MiB)   | HTTP JSON request body bytes                                         |
+
+These optional runtime parameters must be decimal positive safe integers.
+SMTP overrides map to `EdgeMailerOptions.limits`; if none are set, library
+defaults apply. Omitted tighter limits clamp to lower caller-specified bounds.
+Explicit limits must satisfy per-attachment ≤ total attachment ≤ message bytes.
+Streaming is always bounded, never unlimited. A mid-stream overflow cancels the
+source reader and aborts the socket without the final `.` terminator.
+`SAMPLE_MAX_BODY_BYTES` is independent of SMTP limits: oversized JSON returns
+HTTP 400 with the configured byte ceiling. JSON cannot carry a live stream;
+use server-side code for streamed object-storage attachments.
+
+Local RSA DKIM hashes the body before headers and rejects single-pass
+`ReadableStream` attachments. Use provider-managed DKIM for streams (leave
+`DKIM_*` unset), or bounded `Blob` / `Uint8Array` content for local signing.
+See [bounded streaming integration](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
+
 ## Local Smoke
 
 ```sh

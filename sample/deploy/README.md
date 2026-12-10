@@ -54,6 +54,31 @@ For multiline DKIM keys, use a quoted multiline value or the sample's literal
 `\n` representation. `SMTP_USER` and `TEST_RECIPIENT_EMAIL`
 are accepted aliases for existing setups.
 
+### Optional size limits
+
+| Parameter                         | Default             | Meaning                                                              |
+| --------------------------------- | ------------------- | -------------------------------------------------------------------- |
+| `SMTP_MAX_ATTACHMENT_BYTES`       | `10485760` (10 MiB) | Raw/decoded bytes per attachment                                     |
+| `SMTP_MAX_TOTAL_ATTACHMENT_BYTES` | `20971520` (20 MiB) | Combined raw/decoded attachment bytes                                |
+| `SMTP_MAX_MESSAGE_BYTES`          | `26214400` (25 MiB) | Composed MIME bytes, including base64 expansion, before dot-stuffing |
+| `SMTP_MAX_ATTACHMENTS`            | `50`                | Attachment count                                                     |
+| `SAMPLE_MAX_BODY_BYTES`           | `1048576` (1 MiB)   | HTTP JSON request body bytes                                         |
+
+These optional runtime parameters must be decimal positive safe integers.
+SMTP overrides map to `EdgeMailerOptions.limits`; if none are set, library
+defaults apply. Omitted tighter limits clamp to lower caller-specified bounds.
+Explicit limits must satisfy per-attachment ≤ total attachment ≤ message bytes.
+Streaming is always bounded, never unlimited. A mid-stream overflow cancels the
+source reader and aborts the socket without the final `.` terminator.
+`SAMPLE_MAX_BODY_BYTES` is independent of SMTP limits: oversized JSON returns
+HTTP 400 with the configured byte ceiling. JSON cannot carry a live stream;
+use server-side code for streamed object-storage attachments.
+
+Local RSA DKIM hashes the body before headers and rejects single-pass
+`ReadableStream` attachments. Use provider-managed DKIM for streams (leave
+`DKIM_*` unset), or bounded `Blob` / `Uint8Array` content for local signing.
+See [bounded streaming integration](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
+
 ## 2. Validate and upload
 
 ```sh
@@ -107,11 +132,11 @@ URL from `PASS deployed health and unauthenticated rejection`. This is a JSON
 HTTP endpoint, not a webmail UI. Keep your source env file in your secret storage;
 GitHub does not let you download the uploaded secret again.
 
-| Result | What it proves | Next step |
-| --- | --- | --- |
-| Workflow success with sending disabled | App deployed, settings present, unauthenticated sends rejected | Send one explicit test when ready |
-| `PASS one SMTP test accepted` | Your SMTP provider accepted the test message | Check the configured recipient's inbox and spam folder |
-| Message visible in the mailbox | That test reached that mailbox | Integrate with your backend |
+| Result                                 | What it proves                                                 | Next step                                              |
+| -------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------ |
+| Workflow success with sending disabled | App deployed, settings present, unauthenticated sends rejected | Send one explicit test when ready                      |
+| `PASS one SMTP test accepted`          | Your SMTP provider accepted the test message                   | Check the configured recipient's inbox and spam folder |
+| Message visible in the mailbox         | That test reached that mailbox                                 | Integrate with your backend                            |
 
 A healthy endpoint does not validate the SMTP password or prove delivery. To
 perform the next check, rerun the same workflow with `send_test_email=true` as
@@ -174,8 +199,9 @@ For durable queued sending and retry/reconciliation, use the
 - **401:** use the same `SAMPLE_SEND_TOKEN` uploaded for this deployment, in an
   `Authorization: Bearer ...` header. The Cloudflare deployment token is not
   the endpoint token.
-- **400:** send a JSON object of at most 1 MiB. Check the runtime sample's supported
-  request fields before adding attachments or other options.
+- **400:** send a JSON object within `SAMPLE_MAX_BODY_BYTES` (1 MiB by default).
+  Check the returned size/configuration error and supported request fields
+  before adding attachments or other options.
 - **Unconfigured health or failed deployment:** check the failed Actions stage,
   correct your explicit env file, rerun `deploy:setup ... --apply`, then dispatch
   the workflow again.
@@ -191,13 +217,13 @@ For durable queued sending and retry/reconciliation, use the
 
 ## Secret delivery and recovery
 
-| Location                                      | Contents and ownership                                                                             |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Your secret manager / local explicit env file | Source values, owned and recoverable by the deployer                                               |
-| GitHub Actions repository secret              | One target-specific deployment bundle; a delivery copy                                             |
-| Runner temporary directory                    | Runtime-only file, private permissions, removed on success/failure                                  |
-| Cloudflare Worker                             | SMTP and sample runtime settings; provider deployment credentials excluded                         |
-| Public Git repository/package                 | Generic workflows, helper code and blank/example templates only                                    |
+| Location                                      | Contents and ownership                                                     |
+| --------------------------------------------- | -------------------------------------------------------------------------- |
+| Your secret manager / local explicit env file | Source values, owned and recoverable by the deployer                       |
+| GitHub Actions repository secret              | One target-specific deployment bundle; a delivery copy                     |
+| Runner temporary directory                    | Runtime-only file, private permissions, removed on success/failure         |
+| Cloudflare Worker                             | SMTP and sample runtime settings; provider deployment credentials excluded |
+| Public Git repository/package                 | Generic workflows, helper code and blank/example templates only            |
 
 The exact allowlist is in [`config.mjs`](../../scripts/deploy/config.mjs).
 TLS is required on ports 465, 587 or 2525. The active password/OAuth mechanism is

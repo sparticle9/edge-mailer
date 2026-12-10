@@ -99,6 +99,19 @@ What works out of the box, with zero third-party runtime dependencies:
 - `PLAIN`, `LOGIN`, `CRAM-MD5`, and token-only `XOAUTH2`, including UTF-8
   credentials and caller-ordered `authType` preferences, with required-TLS-by-default
   safety.
+- **Bounded streaming SMTP `DATA` composition:** `ReadableStream<Uint8Array>`
+  and `Blob` attachments stream incrementally with base64 encoding and byte-level
+  dot-stuffing. Streaming is always bounded, never unlimited. Configure `limits`
+  (`maxAttachmentBytes`, `maxTotalAttachmentBytes`, `maxMessageBytes`,
+  `maxAttachments`) in code, or `SMTP_MAX_*` env vars in the SMTP samples.
+  Safe defaults are 10 MiB per attachment, 20 MiB total attachment bytes,
+  25 MiB composed message bytes, and 50 attachments. Limits must be positive
+  safe integers; omitted tighter limits clamp to lower caller-specified bounds,
+  while explicit contradictions throw. Mid-stream overflows cancel the source
+  reader and abort the socket without sending the final `.` terminator.
+  Local RSA DKIM hashes the body before headers and rejects single-pass
+  `ReadableStream` attachments: use provider-managed DKIM for streams, or bounded
+  `Blob` / `Uint8Array` content within `limits` for local signing.
 - Capability-aware `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`,
   `DSN`, and no-send `probe()`.
 - Single sends, reusable sessions (`connect`), batches (`sendBatch` / `sendMany`
@@ -107,7 +120,8 @@ What works out of the box, with zero third-party runtime dependencies:
   and sends.
 - Multipart MIME: text, HTML, custom headers, CC/BCC, Reply-To, outbound threading,
   RFC 2047 UTF-8 display names/subjects, RFC 2231 UTF-8 attachment filenames, and
-  raw byte / `Blob` / inline CID attachments.
+  raw byte / `Blob` / inline CID attachments. See the practical
+  [bounded R2 streaming example](CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
 - UTF-8 `.ics` calendar invites (`REQUEST` / `CANCEL` / `PUBLISH`), folded
   RSA-SHA256 DKIM signing, structured receipts/errors (including
   `delivery_unknown`), and redacted observation hooks.
@@ -123,12 +137,6 @@ for local checks and reporting guidance.
 
 These are demand-driven enhancements, not a committed roadmap:
 
-- **Streaming SMTP `DATA` composition:** MIME messages and base64 attachments
-  are composed in memory before `DATA`. True chunked streaming from
-  `ReadableStream` sources is not implemented. For example, sending multi-megabyte
-  PDFs or exports directly from object storage such as Cloudflare R2 can pressure
-  Workers' 128 MB isolate memory limit. Keep attachments small and use signed
-  download links for large files.
 - **Richer iCalendar semantics:** `.ics` generation covers UTC timestamps
   (`YYYYMMDDTHHMMSSZ`) and all-day dates (`YYYYMMDD`), with matching start/end
   value types. `TZID` / `VTIMEZONE` conversion, `RRULE` recurrence, and

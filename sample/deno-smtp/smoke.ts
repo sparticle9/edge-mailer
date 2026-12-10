@@ -7,6 +7,7 @@ import {
   type EmailOptions,
   type MailObservationEvent,
 } from '../../src/deno.ts'
+import { sampleMailLimits } from '../http.ts'
 
 function env(name: string): string | undefined {
   return Deno.env.get(name)
@@ -188,6 +189,7 @@ const config: EdgeMailerOptions = {
     : { username, password: password! },
   authType: authTypes(env('SMTP_AUTH_TYPE')),
   dkim: dkimConfig(),
+  ...sampleMailLimits(env),
   pool: {
     maxConnections: Number(env('SMTP_POOL_MAX_CONNECTIONS') || 1),
     maxMessagesPerConnection: Number(

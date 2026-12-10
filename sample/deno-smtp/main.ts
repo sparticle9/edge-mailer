@@ -7,7 +7,12 @@ import {
   type EmailOptions,
   type MailObservationEvent,
 } from '../../src/deno.ts'
-import { isSampleAuthorized, readSampleBody } from '../http.ts'
+import {
+  isSampleAuthorized,
+  readSampleBody,
+  sampleMailLimits,
+  samplePositiveInteger,
+} from '../http.ts'
 
 function env(name: string): string | undefined {
   return Deno.env.get(name)
@@ -79,6 +84,7 @@ function smtpConfig(): EdgeMailerOptions {
       : { username, password: password! },
     authType: authTypes(env('SMTP_AUTH_TYPE')),
     dkim: dkimConfig(),
+    ...sampleMailLimits(env),
     pool: {
       maxConnections: Number(env('SMTP_POOL_MAX_CONNECTIONS') || 1),
       maxMessagesPerConnection: Number(
@@ -151,17 +157,28 @@ Deno.serve(async request => {
   let body: Partial<EmailOptions> & {
     captureObservation?: boolean
   }
+  let config: EdgeMailerOptions
   try {
-    body = await readSampleBody(request)
-  } catch {
+    const maxBodyBytes =
+      samplePositiveInteger(
+        env('SAMPLE_MAX_BODY_BYTES'),
+        'SAMPLE_MAX_BODY_BYTES',
+      ) ?? 1_048_576
+    body = await readSampleBody(request, maxBodyBytes)
+    config = smtpConfig()
+  } catch (error) {
     return Response.json(
-      { error: 'Expected a JSON object of at most 1 MiB' },
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Invalid request body or SMTP configuration',
+      },
       { status: 400 },
     )
   }
   const email = sampleEmail(body)
   const observationEvents: MailObservationEvent[] = []
-  const config = smtpConfig()
   config.signal = request.signal
   if (body.captureObservation) {
     config.observation = {

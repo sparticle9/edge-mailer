@@ -18,6 +18,11 @@ export const runtimeKeys = [
   'SMTP_POOL_IDLE_TIMEOUT_MS',
   'SMTP_RESPONSE_TIMEOUT_MS',
   'SMTP_SOCKET_TIMEOUT_MS',
+  'SMTP_MAX_ATTACHMENT_BYTES',
+  'SMTP_MAX_TOTAL_ATTACHMENT_BYTES',
+  'SMTP_MAX_MESSAGE_BYTES',
+  'SMTP_MAX_ATTACHMENTS',
+  'SAMPLE_MAX_BODY_BYTES',
   'DKIM_DOMAIN',
   'DKIM_SELECTOR',
   'DKIM_PRIVATE_KEY',
@@ -111,6 +116,11 @@ export function deploymentConfig(target, input) {
     'SMTP_POOL_IDLE_TIMEOUT_MS',
     'SMTP_RESPONSE_TIMEOUT_MS',
     'SMTP_SOCKET_TIMEOUT_MS',
+    'SMTP_MAX_ATTACHMENT_BYTES',
+    'SMTP_MAX_TOTAL_ATTACHMENT_BYTES',
+    'SMTP_MAX_MESSAGE_BYTES',
+    'SMTP_MAX_ATTACHMENTS',
+    'SAMPLE_MAX_BODY_BYTES',
   ]) {
     if (
       env[key] !== undefined &&
@@ -120,6 +130,23 @@ export function deploymentConfig(target, input) {
     )
       throw new Error(`Invalid ${key}`)
   }
+  const messageLimit = Number(env.SMTP_MAX_MESSAGE_BYTES || 26_214_400)
+  const totalLimit =
+    env.SMTP_MAX_TOTAL_ATTACHMENT_BYTES === undefined
+      ? Math.min(20_971_520, messageLimit)
+      : Number(env.SMTP_MAX_TOTAL_ATTACHMENT_BYTES)
+  const attachmentLimit =
+    env.SMTP_MAX_ATTACHMENT_BYTES === undefined
+      ? Math.min(10_485_760, totalLimit)
+      : Number(env.SMTP_MAX_ATTACHMENT_BYTES)
+  if (totalLimit > messageLimit)
+    throw new Error(
+      'SMTP_MAX_TOTAL_ATTACHMENT_BYTES must not exceed SMTP_MAX_MESSAGE_BYTES',
+    )
+  if (attachmentLimit > totalLimit)
+    throw new Error(
+      'SMTP_MAX_ATTACHMENT_BYTES must not exceed SMTP_MAX_TOTAL_ATTACHMENT_BYTES',
+    )
   if (
     ['DKIM_DOMAIN', 'DKIM_SELECTOR', 'DKIM_PRIVATE_KEY'].some(key => env[key])
   ) {

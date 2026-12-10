@@ -8,6 +8,11 @@ import { parseEnv } from 'node:util'
 import { deploymentConfig, runtimeEnv } from '../../scripts/deploy/config.mjs'
 import { uploadConfig } from '../../scripts/deploy/setup.mjs'
 import { deploy, verifyDeployment } from '../../scripts/deploy/run.mjs'
+import {
+  readSampleBody,
+  sampleMailLimits,
+  samplePositiveInteger,
+} from '../../sample/http.ts'
 
 const root = process.cwd()
 const common = {
@@ -41,6 +46,199 @@ test('normalizes existing aliases and excludes unrelated env values and provider
   assert.equal(config.env.UNRELATED_PASSWORD, undefined)
   assert.equal(runtimeEnv(config).CLOUDFLARE_API_TOKEN, undefined)
   assert.equal(config.env.SMTP_TLS_POLICY, 'require-starttls')
+})
+
+const sizeLimits = {
+  SMTP_MAX_ATTACHMENT_BYTES: '1048576',
+  SMTP_MAX_TOTAL_ATTACHMENT_BYTES: '2097152',
+  SMTP_MAX_MESSAGE_BYTES: '3145728',
+  SMTP_MAX_ATTACHMENTS: '5',
+  SAMPLE_MAX_BODY_BYTES: '524288',
+}
+
+test('valid size limits are validated and forwarded unchanged to runtime', () => {
+  const config = deploymentConfig('cloudflare', { ...cf().env, ...sizeLimits })
+  for (const [key, value] of Object.entries(sizeLimits)) {
+    assert.equal(config.env[key], value)
+    assert.equal(runtimeEnv(config)[key], value)
+    assert.equal(runtimeEnv(cf())[key], undefined)
+  }
+  // Lowering only a broader bound lets the library clamp omitted tighter limits.
+  for (const key of [
+    'SMTP_MAX_MESSAGE_BYTES',
+    'SMTP_MAX_TOTAL_ATTACHMENT_BYTES',
+  ]) {
+    const partial = deploymentConfig('cloudflare', {
+      ...cf().env,
+      [key]: '1024',
+    })
+    assert.equal(runtimeEnv(partial)[key], '1024')
+    assert.equal(runtimeEnv(partial).SMTP_MAX_ATTACHMENT_BYTES, undefined)
+  }
+  assert.equal(
+    runtimeEnv(
+      deploymentConfig('cloudflare', {
+        ...cf().env,
+        SAMPLE_MAX_BODY_BYTES: String(Number.MAX_SAFE_INTEGER),
+      }),
+    ).SAMPLE_MAX_BODY_BYTES,
+    String(Number.MAX_SAFE_INTEGER),
+  )
+})
+
+test('size limits reject non-positive, non-integer and unsafe values without echoing them', () => {
+  for (const key of Object.keys(sizeLimits)) {
+    for (const value of [
+      '0',
+      '-1',
+      'NaN',
+      'Infinity',
+      '1.5',
+      '1e3',
+      ' 2',
+      '9007199254740992',
+    ]) {
+      assert.throws(
+        () => deploymentConfig('cloudflare', { ...cf().env, [key]: value }),
+        { message: `Invalid ${key}` },
+      )
+    }
+  }
+})
+
+test('contradictory size limits are rejected, including non-adjacent explicit bounds', () => {
+  for (const changes of [
+    {
+      SMTP_MAX_ATTACHMENT_BYTES: '2048',
+      SMTP_MAX_TOTAL_ATTACHMENT_BYTES: '1024',
+    },
+    { SMTP_MAX_TOTAL_ATTACHMENT_BYTES: '2048', SMTP_MAX_MESSAGE_BYTES: '1024' },
+    { SMTP_MAX_ATTACHMENT_BYTES: '2048', SMTP_MAX_MESSAGE_BYTES: '1024' },
+  ]) {
+    assert.throws(
+      () => deploymentConfig('cloudflare', { ...cf().env, ...changes }),
+      /SMTP_MAX_.* must not exceed SMTP_MAX_/,
+    )
+  }
+})
+
+test('sample parsers map optional limits and reject invalid or contradictory env strings', () => {
+  assert.deepEqual(
+    sampleMailLimits(() => undefined),
+    {},
+  )
+  assert.deepEqual(
+    sampleMailLimits(key => sizeLimits[key]),
+    {
+      limits: {
+        maxAttachmentBytes: 1048576,
+        maxTotalAttachmentBytes: 2097152,
+        maxMessageBytes: 3145728,
+        maxAttachments: 5,
+      },
+    },
+  )
+  assert.deepEqual(
+    sampleMailLimits(key =>
+      key === 'SMTP_MAX_MESSAGE_BYTES' ? '1024' : undefined,
+    ),
+    {
+      limits: { maxMessageBytes: 1024 },
+    },
+  )
+  for (const key of Object.keys(sizeLimits)) {
+    for (const value of [
+      '',
+      '0',
+      '-1',
+      'NaN',
+      'Infinity',
+      '1.5',
+      '1e3',
+      '9007199254740992',
+    ]) {
+      assert.throws(() => samplePositiveInteger(value, key), {
+        message: `${key} must be a positive safe integer`,
+      })
+      if (key !== 'SAMPLE_MAX_BODY_BYTES') {
+        assert.throws(
+          () => sampleMailLimits(name => (name === key ? value : undefined)),
+          /positive safe integer/,
+        )
+      }
+    }
+  }
+  assert.throws(
+    () =>
+      sampleMailLimits(
+        key =>
+          ({
+            SMTP_MAX_ATTACHMENT_BYTES: '2048',
+            SMTP_MAX_TOTAL_ATTACHMENT_BYTES: '1024',
+          })[key],
+      ),
+    /must not exceed/,
+  )
+  assert.throws(
+    () =>
+      sampleMailLimits(
+        key =>
+          ({
+            SMTP_MAX_TOTAL_ATTACHMENT_BYTES: '2048',
+            SMTP_MAX_MESSAGE_BYTES: '1024',
+          })[key],
+      ),
+    /must not exceed/,
+  )
+})
+
+test('sample JSON ceiling counts bytes, permits its exact boundary, and validates before reading', async () => {
+  const request = body =>
+    new Request('https://example.com', { method: 'POST', body })
+  const json = '{"text":"é"}'
+  const bytes = new TextEncoder().encode(json).byteLength
+  assert.deepEqual(await readSampleBody(request(json), bytes), { text: 'é' })
+  await assert.rejects(
+    readSampleBody(request(json), bytes - 1),
+    /SAMPLE_MAX_BODY_BYTES/,
+  )
+  for (const max of [0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(
+      readSampleBody(new Request('https://example.com'), max),
+      /positive safe integer/,
+    )
+  }
+  await assert.rejects(
+    readSampleBody(request(' '.repeat(1_048_577))),
+    /1048576 bytes/,
+  )
+  for (const body of ['[]', 'null', 'not json']) {
+    await assert.rejects(
+      readSampleBody(request(body)),
+      /Expected a JSON object/,
+    )
+  }
+})
+
+test('sample JSON overflow cancels the source even without an honest Content-Length', async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(33))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  const request = new Request('https://example.com', {
+    method: 'POST',
+    body,
+    duplex: 'half',
+    headers: { 'Content-Length': '1' },
+  })
+  await assert.rejects(readSampleBody(request, 32), /32 bytes/)
+  assert.equal(cancelled, true)
+  assert.equal(body.locked, false)
 })
 
 test('rejects unsupported targets and unsafe settings without disclosing values', async () => {

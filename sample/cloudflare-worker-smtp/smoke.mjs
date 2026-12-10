@@ -55,7 +55,28 @@ function collectVars() {
     throw new Error('Missing SMTP_PASSWORD')
   }
 
+  // These bindings are parsed into MailSizeLimits by the Worker before sending.
+  const sizeVars = {}
+  for (const key of [
+    'SMTP_MAX_ATTACHMENT_BYTES',
+    'SMTP_MAX_TOTAL_ATTACHMENT_BYTES',
+    'SMTP_MAX_MESSAGE_BYTES',
+    'SMTP_MAX_ATTACHMENTS',
+    'SAMPLE_MAX_BODY_BYTES',
+  ]) {
+    const value = env(key)
+    if (value === undefined) continue
+    if (
+      !/^\d+$/.test(value) ||
+      !Number.isSafeInteger(Number(value)) ||
+      Number(value) < 1
+    ) {
+      throw new Error(`${key} must be a positive safe integer`)
+    }
+    sizeVars[key] = value
+  }
   const values = {
+    ...sizeVars,
     SAMPLE_SEND_TOKEN: sampleToken,
     SMTP_HOST: required('SMTP_HOST'),
     SMTP_PORT: env('SMTP_PORT'),

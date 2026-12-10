@@ -126,6 +126,19 @@ CLI / self-hosted Deno (`edge-mailer/deno` /
   for authenticated connections.
 - `PLAIN`, `LOGIN`, `CRAM-MD5`, and token-only `XOAUTH2`, UTF-8 credentials,
   and caller-ordered `authType` preferences.
+- **Bounded streaming SMTP `DATA` composition:** `ReadableStream<Uint8Array>`
+  and `Blob` attachments stream incrementally with base64 encoding and byte-level
+  dot-stuffing. Streaming is always bounded, never unlimited. Configure `limits`
+  (`maxAttachmentBytes`, `maxTotalAttachmentBytes`, `maxMessageBytes`,
+  `maxAttachments`) in code, or `SMTP_MAX_*` env vars in the SMTP samples.
+  Safe defaults are 10 MiB per attachment, 20 MiB total attachment bytes,
+  25 MiB composed message bytes, and 50 attachments. Limits must be positive
+  safe integers; omitted tighter limits clamp to lower caller-specified bounds,
+  while explicit contradictions throw. Mid-stream overflows cancel the source
+  reader and abort the socket without sending the final `.` terminator.
+  Local RSA DKIM hashes the body before headers and rejects single-pass
+  `ReadableStream` attachments: use provider-managed DKIM for streams, or bounded
+  `Blob` / `Uint8Array` content within `limits` for local signing.
 - Capability-aware `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`,
   `DSN`, and no-send `probe()`.
 - Single sends, reusable `connect` sessions, `sendBatch` / `sendMany` with
@@ -146,10 +159,6 @@ inbox-delivery guarantee.
 
 ### Yet to be done — demand-driven, not actively scheduled
 
-- **Streaming SMTP `DATA`:** MIME and base64 attachments are composed in memory,
-  not streamed from `ReadableStream`. Multi-megabyte PDFs or exports from
-  object storage such as R2 can pressure Workers' 128 MB isolate memory limit.
-  Keep attachments small and use signed download links for large files.
 - **Richer calendars:** UTC `YYYYMMDDTHHMMSSZ` and all-day `YYYYMMDD` are
   supported with matching start/end types. `TZID` / `VTIMEZONE` conversion,
   `RRULE` recurrence, and `VALARM` reminders are not built in.
