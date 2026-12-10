@@ -434,7 +434,15 @@ describe('independent DKIM interoperability', () => {
       const der = new Uint8Array(
         await crypto.subtle.exportKey('pkcs8', keyPair.privateKey),
       )
-      const privateKey = `-----BEGIN PRIVATE KEY-----\n${btoa(Array.from(der, byte => String.fromCharCode(byte)).join(''))}\n-----END PRIVATE KEY-----`
+      const label = 'PRIVATE KEY'
+      const body = btoa(
+        Array.from(der, byte => String.fromCharCode(byte)).join(''),
+      )
+      const privateKey = [
+        `-----BEGIN ${label}-----`,
+        ...(body.match(/.{1,64}/g) || [body]),
+        `-----END ${label}-----`,
+      ].join('\n')
       const unsigned = new Email({
         ...message,
         from: { name: 'Dr. 张三 (北京, "VIP")', email: 'sender@example.com' },
