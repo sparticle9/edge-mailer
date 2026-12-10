@@ -1,5 +1,16 @@
 # Development
 
+## 0.9.0 integration checklist
+
+Use the [provider profile matrix](CLIENT-INTEGRATION.md#provider-compatibility--profile-reference)
+and [agent skill](.agents/skills/edge-mailer/SKILL.md) when onboarding an app.
+Probe TLS/EHLO first; live smokes below send real mail and require explicit
+recipient authorization. Protocol tests are not provider-specific live verdicts.
+For attachments, set `limits`, handle direct/wrapped `MailSizeLimitError`, and
+follow the [bounded streaming recipe](CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
+Keep `ReadableStream` plus `size` server-side, use provider-managed DKIM for
+streams, and reconcile `delivery_unknown` before opening a new stream to retry.
+
 ## Quickstart
 
 Configure the Worker compatibility date:
@@ -16,7 +27,8 @@ Use `EdgeMailer` from a Cloudflare Worker:
 import { EdgeMailer } from 'edge-mailer/cloudflare'
 
 export default {
-  async fetch() {
+  async fetch(request, env) {
+    // Call only after application authorization; never expose an open relay.
     const receipt = await EdgeMailer.send(
       {
         host: 'smtp.example.com',
@@ -26,7 +38,7 @@ export default {
         tlsPolicy: 'require-starttls',
         credentials: {
           username: 'sender@example.com',
-          password: 'smtp-password',
+          password: env.SMTP_PASSWORD,
         },
         authType: ['plain', 'login'],
       },
@@ -47,7 +59,9 @@ export default {
 Use `DenoMailer` from Deno:
 
 ```ts
-import { DenoMailer } from 'edge-mailer/deno'
+import { DenoMailer } from 'jsr:@sparticle9/edge-mailer/deno'
+
+const env = { SMTP_PASSWORD: Deno.env.get('SMTP_PASSWORD') }
 
 const receipt = await DenoMailer.send(
   {
@@ -58,7 +72,7 @@ const receipt = await DenoMailer.send(
     tlsPolicy: 'require-starttls',
     credentials: {
       username: 'sender@example.com',
-      password: 'smtp-password',
+      password: env.SMTP_PASSWORD,
     },
     authType: ['plain', 'login'],
   },
@@ -160,7 +174,8 @@ pnpm run format
 Public releases use SemVer with `vX.Y.Z` GitHub releases. The package version
 must stay in sync across `package.json`, `jsr.json`, the Git tag, npm, and JSR.
 
-Run the local release gate:
+Run the local release gate from a clean committed worktree (JSR dry-run rejects
+uncommitted changes):
 
 ```sh
 pnpm run release:dry-run
@@ -294,7 +309,8 @@ When reporting a delivery or compatibility issue, include:
 - Auth method requested and auth method advertised by the server.
 - Redacted config with passwords, tokens, and recipient PII removed.
 - The structured `SMTPError` fields: `stage`, `command`, `response`,
-  `responseCode`, and `transient`.
+  `responseCode`, `reason`, `retryHint`, and `nextAction`. Redact the response
+  text; servers may reflect sensitive input.
 - Whether the failure is reproducible with `pnpm run test:smoke:smtp`.
 
 Never share SMTP passwords, OAuth tokens, private keys, or full recipient lists

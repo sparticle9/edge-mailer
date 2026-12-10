@@ -10,10 +10,10 @@ deployable starting points for real SMTP credentials, while `test/` is the
 internal regression suite. Samples live in the OSS repository for DX and
 copy/adapt workflows, but they are not shipped inside the npm or JSR package.
 
-| Runtime            | Folder                                           | Live deploy target              | Direct SMTP support                                | Current proof                                                      |
-| ------------------ | ------------------------------------------------ | ------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------ |
-| Cloudflare Workers | [cloudflare-worker-smtp](cloudflare-worker-smtp) | `workers.dev` or a Worker route | `cloudflare:sockets` outbound TCP                  | Local Wrangler smoke and live `workers.dev` SMTP acceptance passed |
-| Deno               | [deno-smtp](deno-smtp)                           | Local / self-hosted Deno        | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` | Local Deno SMTP tests                                              |
+| Runtime            | Folder                                           | Live deploy target              | Direct SMTP support                                | Current proof                                                                    |
+| ------------------ | ------------------------------------------------ | ------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Cloudflare Workers | [cloudflare-worker-smtp](cloudflare-worker-smtp) | `workers.dev` or a Worker route | `cloudflare:sockets` outbound TCP                  | Automated Worker tests; historical live acceptance, not a 0.9.0 provider verdict |
+| Deno               | [deno-smtp](deno-smtp)                           | Local / self-hosted Deno        | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` | Local Deno SMTP tests                                                            |
 
 ## Fast Path
 
@@ -66,7 +66,10 @@ public key (`p=...`); leave `DKIM_PRIVATE_KEY` unset.
 [Deploy the Cloudflare SMTP sample from an explicit `.env.deploy.cloudflare` file](deploy), with one
 CLI upload and a manual workflow run. Live SMTP sending is an optional checkbox.
 
-## Application starters (0.8.5)
+## Application starters
+
+These starters use the current library. The linked 0.8.5 verdicts are historical
+evidence, not fresh 0.9.0 deployment or delivery checks.
 
 - [Contact form](contact-form): browser UI, fixed recipient/sender, validated
   Reply-To, Turnstile, HMAC IP keys, and durable submission limits.
@@ -77,6 +80,19 @@ CLI upload and a manual workflow run. Live SMTP sending is an optional checkbox.
 
 Run `pnpm run test:starters` and `pnpm run check:starters` from the repository root.
 These checks use no real SMTP credentials and send no external email.
+
+## 0.9.0 bounds and provider setup
+
+Use the [provider matrix](../CLIENT-INTEGRATION.md#provider-compatibility--profile-reference)
+to select a profile, then `probe()` and an explicitly authorized smoke to
+qualify your own tenant/relay. SMTP HTTP samples expose
+`SMTP_MAX_ATTACHMENT_BYTES`, `SMTP_MAX_TOTAL_ATTACHMENT_BYTES`,
+`SMTP_MAX_MESSAGE_BYTES`, `SMTP_MAX_ATTACHMENTS`, and the separate
+`SAMPLE_MAX_BODY_BYTES` JSON ceiling; see each runtime guide for defaults.
+Programmatic R2/`ReadableStream` attachments use `limits` and an optional `size`
+hint with provider-managed DKIM. JSON requests cannot contain live streams.
+Contact-form/outbox deliberately accept smaller text-only payloads and do not
+consume those SMTP sample env overrides.
 
 ## Runtime Guides
 
@@ -116,17 +132,18 @@ secrets are configured for CI.
 | `pnpm run test:smoke:cloudflare`                            | 1 email to `SMTP_TO` or `TEST_RECIPIENT_EMAIL`: subject `[edge-mailer sample] cloudflare-<ISO timestamp>`                                                                   |
 | Cloudflare live smoke in `cloudflare-worker-smtp/README.md` | 2 emails to `SMTP_TO` or `TEST_RECIPIENT_EMAIL`: subjects `[edge-mailer sample] cloudflare-<ISO timestamp>` and `[edge-mailer sample] Cloudflare rich MIME <ISO timestamp>` |
 | `pnpm run test:smoke:deno`                                  | 1 email to `SMTP_TO` or `TEST_RECIPIENT_EMAIL`: subject `[edge-mailer smoke] deno-<ISO timestamp>`                                                                          |
-| Deno live smoke in `deno-smtp/README.md`                    | 2 emails to `SMTP_TO` or `TEST_RECIPIENT_EMAIL`: subjects `[edge-mailer sample] Deno <ISO timestamp>` and `[edge-mailer sample] Deno rich MIME <ISO timestamp>`             |
 
-## AI Assistant Prompt
+## AI Agent Prompt
 
 Use this prompt with a local AI coding assistant after filling local secret
 values:
 
 ```text
 Use the Edge Mailer sample in this folder. Do not print or commit secrets.
-Follow the runtime-specific README exactly, use ignored local env files for
-credentials, deploy the sample, then prove GET health, unauthenticated POST
-rejection when SAMPLE_SEND_TOKEN is set, authorized POST SMTP acceptance, and
-the expected email count/subjects.
+Read .agents/skills/edge-mailer/SKILL.md and the runtime-specific README. Use
+required TLS, bounded limits, and the provider matrix. Run local checks first.
+Within my explicitly authorized target/recipient scope, deploy and verify health
+and unauthenticated rejection. Send live mail only if opted in, state the expected
+email count first, and reconcile delivery_unknown before retrying. Report SMTP
+acceptance separately from mailbox receipt.
 ```

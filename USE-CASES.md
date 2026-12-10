@@ -6,6 +6,12 @@ SMTP session, MIME, attachments, and structured results without adding runtime
 dependencies. Your application owns who may send, when to retry, and how to
 handle delivery outcomes.
 
+For provider setup, use the [profile reference matrix](CLIENT-INTEGRATION.md#provider-compatibility--profile-reference).
+For agent-assisted integration, start with the
+[copy-paste prompt](CLIENT-INTEGRATION.md#ai-agent-integration-prompt).
+Profile defaults and automated tests are not per-provider live-send verdicts;
+qualify the specific tenant/relay before production use.
+
 ## Pick your first workflow
 
 | User story                                                                 | What you can use today                                                  | Application work still needed                                              |

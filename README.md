@@ -77,7 +77,30 @@ A receipt confirms SMTP server acceptance, not inbox delivery. Keep SMTP
 credentials on the server, and never turn this snippet into an unauthenticated
 public send endpoint. Runnable samples are linked below.
 
-## Upgrading to 0.8
+## Use with an AI coding agent
+
+Give your agent [llms.txt](llms.txt) and the packaged
+[Edge Mailer skill](.agents/skills/edge-mailer/SKILL.md), then paste:
+
+```text
+Integrate Edge Mailer 0.9.0 into this existing Worker or Deno app. Read llms.txt,
+.agents/skills/edge-mailer/SKILL.md, and CLIENT-INTEGRATION.md first. Select the
+runtime import and provider profile, use required TLS, probe() before onboarding,
+bounded limits and AbortSignal. Keep secrets server-side. Handle MailSizeLimitError
+and reconcile delivery_unknown before retrying. Verify locally; do not deploy
+or send live email unless I authorize that action and its target/recipient.
+```
+
+## Upgrading to 0.9
+
+Version 0.9 adds bounded streaming attachments and `MailSizeLimits`. Review
+[streaming and size-limit integration](CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2)
+when upgrading: existing oversized messages can now be rejected. Handle
+`MailSizeLimitError`, including when wrapped in `SMTPError.cause`, and reopen
+single-pass streams for any deliberate retry. Local DKIM cannot sign single-pass
+`ReadableStream` attachments; use provider-managed DKIM or bounded replayable content.
+
+### Earlier 0.8 security changes
 
 Authenticated connections now require TLS unless you explicitly opt into
 `opportunistic` or `no-starttls` policy for a controlled plaintext server.
@@ -185,6 +208,38 @@ apps or internal tests.
   regression coverage. Do not use this folder as user documentation.
 - `scripts/`: release checks, local smoke helpers, and package maintenance.
 
+## Provider Compatibility & Profile Reference
+
+These are configuration profiles, **not dated live-send verdicts**. Defaults
+are backed by the library's protocol/runtime suite; no row claims a live test
+of your provider, tenant, or relay. Start with `probe()` for TLS/EHLO capabilities,
+then use the repository's smoke scripts with an authorized recipient to verify
+credentials and SMTP acceptance. A probe does not authenticate credentials or send mail, and SMTP
+acceptance is not proof of inbox placement.
+
+| Provider                            | Helper                   | Port & TLS                                                           | Auth                                                       | Verification & Key Prerequisites / Quirks                                                                                                                                                                                                            |
+| ----------------------------------- | ------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Amazon SES SMTP                     | `sesSmtpProfile`         | `email-smtp.<region>.amazonaws.com:587` STARTTLS; `465` implicit TLS | `PLAIN` / `LOGIN`                                          | Set the region (helper defaults to `us-east-1`); SMTP credentials differ from AWS IAM access keys. Verify sending identity and sandbox recipient restrictions. Provider-managed DKIM recommended.                                                    |
+| Google Workspace                    | `googleWorkspaceProfile` | `smtp.gmail.com:587` STARTTLS                                        | `XOAUTH2`; App Password with `PLAIN` / `LOGIN`             | Helper defaults to XOAUTH2. Tokens need `https://mail.google.com/`; App Password availability depends on account/admin policy and requires an explicit password auth override.                                                                       |
+| Microsoft 365 / Exchange Online     | `microsoft365Profile`    | `smtp.office365.com:587` STARTTLS                                    | `XOAUTH2`; `LOGIN` only where basic auth remains permitted | Delegated tokens need `https://outlook.office.com/SMTP.Send`. Tenant and mailbox SMTP AUTH policy must permit the connection (mailbox overrides apply). Consumer Outlook often disables SMTP AUTH; this profile is not a consumer-account guarantee. |
+| Yandex SMTP                         | `yandexSmtpProfile`      | `smtp.yandex.com:465` implicit TLS                                   | `XOAUTH2` / `PLAIN` / `LOGIN`                              | Enable mail-client access and app-password/OAuth access as required; verify advertised AUTH and account sending limits. Helper preferences do not prove every mechanism is enabled for your account.                                                 |
+| Custom / Postfix / self-hosted SMTP | `customSmtpProfile`      | Your host: `587` / `2525` STARTTLS; `465` implicit TLS               | `PLAIN` / `LOGIN`; configurable `CRAM-MD5` / `XOAUTH2`     | Defaults to `587`, STARTTLS enabled, `require-tls`, and PLAIN/LOGIN. Set explicit TLS and auth preferences; verify relay permissions, certificates, EHLO capabilities, and sender policy.                                                            |
+
+Helpers are exported from both runtime entrypoints. `authType` uses lowercase
+values, for example `['plain', 'login']`; set only the mechanisms appropriate to
+your credential. Google App Password users must override `authType`; for token
+profiles, prefer explicit `authType: 'xoauth2'`. When switching to port `465`,
+set **all** of `port: 465`, `secure: true`, `startTls: false`, and
+`tlsPolicy: 'require-tls'`. For `587` / `2525`, use `secure: false`,
+`startTls: true`, and `tlsPolicy: 'require-starttls'`; changing the port alone
+does not recompute the helper's TLS defaults. Add `limits` and `signal` to the
+returned mailer config, not to the helper options.
+
+Provider references: [SES SMTP credentials](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html),
+[Google SMTP](https://developers.google.com/workspace/gmail/imap/imap-smtp),
+[Exchange Online SMTP AUTH policy](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/authenticated-client-smtp-submission),
+and [Yandex mail-client settings](https://yandex.com/support/yandex-360/business/mail/en/mail-clients/mail-clients-troubleshooting).
+
 ## Capability Probe
 
 Probe a provider before sending mail:
@@ -260,22 +315,22 @@ Runnable samples and deploy quickstarts live in [sample](https://github.com/spar
 
 ## Runtime Matrix
 
-| Capability              | Cloudflare Workers                                                                                                                | Deno CLI / self-hosted runtime                     |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| Import path             | `edge-mailer/cloudflare`                                                                                                          | `edge-mailer/deno`                                 |
-| Runtime class           | `EdgeMailer`                                                                                                                      | `DenoMailer`                                       |
-| Socket backend          | `cloudflare:sockets`                                                                                                              | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` |
-| Direct SMTP             | Yes, outbound TCP sockets                                                                                                         | Yes, Deno TCP/TLS sockets                          |
-| Port `587` STARTTLS     | Yes                                                                                                                               | Yes                                                |
-| Port `465` implicit TLS | Yes                                                                                                                               | Yes                                                |
-| Port `25`               | Not supported by Cloudflare Workers                                                                                               | Not recommended; provider/runtime policy may vary  |
-| Auth                    | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`                                                                                           | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`            |
-| SMTP extensions         | `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`, `DSN`                                                                 | Same shared SMTP core                              |
-| Message features        | Text, HTML, custom headers, CC/BCC, reply-to, outbound threading headers, inline/CID attachments, raw byte/Blob attachment inputs | Same shared MIME/message builder                   |
-| Pooling and batch       | Bounded pool, `send`, `sendBatch`, `sendMany`                                                                                     | Same API and behavior                              |
-| DKIM                    | RSA DKIM signing before `DATA`                                                                                                    | Same DKIM implementation                           |
-| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                        | Automated local Deno SMTP tests                    |
-| Status                  | First-class edge runtime support                                                                                                  | First-class edge runtime support                   |
+| Capability              | Cloudflare Workers                                                                                                                                     | Deno CLI / self-hosted runtime                     |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
+| Import path             | `edge-mailer/cloudflare`                                                                                                                               | `edge-mailer/deno`                                 |
+| Runtime class           | `EdgeMailer`                                                                                                                                           | `DenoMailer`                                       |
+| Socket backend          | `cloudflare:sockets`                                                                                                                                   | `Deno.connect`, `Deno.connectTls`, `Deno.startTls` |
+| Direct SMTP             | Yes, outbound TCP sockets                                                                                                                              | Yes, Deno TCP/TLS sockets                          |
+| Port `587` STARTTLS     | Yes                                                                                                                                                    | Yes                                                |
+| Port `465` implicit TLS | Yes                                                                                                                                                    | Yes                                                |
+| Port `25`               | Not supported by Cloudflare Workers                                                                                                                    | Not recommended; provider/runtime policy may vary  |
+| Auth                    | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`                                                                                                                | `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`            |
+| SMTP extensions         | `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `REQUIRETLS`, `DSN`                                                                                      | Same shared SMTP core                              |
+| Message features        | Text, HTML, custom headers, CC/BCC, reply-to, outbound threading headers, inline/CID attachments, raw byte/Blob and bounded ReadableStream attachments | Same shared MIME/message builder                   |
+| Pooling and batch       | Bounded pool, `send`, `sendBatch`, `sendMany`                                                                                                          | Same API and behavior                              |
+| DKIM                    | RSA DKIM signing before `DATA`                                                                                                                         | Same DKIM implementation                           |
+| Smoke status            | Automated Worker tests; prior live acceptance, not rerun for every release                                                                             | Automated local Deno SMTP tests                    |
+| Status                  | First-class edge runtime support                                                                                                                       | First-class edge runtime support                   |
 
 Cloudflare Workers is the only supported hosted deployment target. Following
 [the Deno team joining Cloudflare](https://deno.com/blog/cloudflare)

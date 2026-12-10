@@ -9,8 +9,18 @@ implicit TLS.
 For a repeatable `.env.*` → GitHub secret → deployment flow, use the
 [shared deployment guide](../deploy). Setup requires no GitHub settings-page
 entry. The workflows check health/auth by default; sending one test email is opt-in.
-After the run succeeds, follow [After deployment](../deploy#4-after-deployment)
+After the run succeeds, follow [After deployment](../deploy/README.md#4-after-deployment)
 for the URL, first real email, backend integration, and troubleshooting.
+
+## Provider onboarding
+
+Select endpoints/auth using the [provider matrix](../../CLIENT-INTEGRATION.md#provider-compatibility--profile-reference).
+Use `probe()` for TLS/EHLO, then an authorized live smoke for authentication and
+SMTP acceptance. Automated suites do not establish live compatibility with your
+tenant. Never automatically repeat a send after `delivery_unknown` or an
+unconfirmed HTTP result. These guides use the 0.9.0 bounded streaming core;
+[R2/stream integration](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2)
+is server-side code, not a JSON upload format.
 
 ## Env
 
@@ -85,7 +95,8 @@ Explicit limits must satisfy per-attachment ≤ total attachment ≤ message byt
 Streaming is always bounded, never unlimited. A mid-stream overflow cancels the
 source reader and aborts the socket without the final `.` terminator.
 `SAMPLE_MAX_BODY_BYTES` is independent of SMTP limits: oversized JSON returns
-HTTP 400 with the configured byte ceiling. JSON cannot carry a live stream;
+HTTP 400 with the configured byte ceiling. Separately, `/dry-run` returns HTTP
+413 for composed-message or attachment `MailSizeLimitError`. JSON cannot carry a live stream;
 use server-side code for streamed object-storage attachments.
 
 Local RSA DKIM hashes the body before headers and rejects single-pass
@@ -153,8 +164,10 @@ const url = process.env.WORKER_URL
 if (!url) throw new Error('Set WORKER_URL first')
 
 const fs = require('node:fs')
-const envText = fs.readFileSync('sample/cloudflare-worker-smtp/.env.production', 'utf8')
-const token = envText.match(/^SAMPLE_SEND_TOKEN=(.*)$/m)?.[1]
+const { parseEnv } = require('node:util')
+const { SAMPLE_SEND_TOKEN: token } = parseEnv(
+  fs.readFileSync('sample/cloudflare-worker-smtp/.env.production', 'utf8'),
+)
 if (!token) throw new Error('Missing SAMPLE_SEND_TOKEN')
 
 const json = async response => {

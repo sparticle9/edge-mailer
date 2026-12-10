@@ -46,6 +46,14 @@ is still prerelease, and security fixes can tighten previously accepted input.
   arbitrary secrets reflected by a server. Prefer summary events and selected
   status fields in production. Receipts intentionally contain recipient data.
 
+Size failures may be `MailSizeLimitError` directly or wrapped in
+`SMTPError.cause`; do not retry unchanged oversized content. The SMTP HTTP
+sample env adapters use `SMTP_MAX_ATTACHMENT_BYTES`,
+`SMTP_MAX_TOTAL_ATTACHMENT_BYTES`, `SMTP_MAX_MESSAGE_BYTES`, and
+`SMTP_MAX_ATTACHMENTS`. These are not automatically read by the library or the
+contact-form/outbox starters. See the [size-limit recipe](CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2)
+for programmatic `limits` and stream hints.
+
 ## Repository and release safety
 
 The npm and JSR packages contain the library and public integration docs.

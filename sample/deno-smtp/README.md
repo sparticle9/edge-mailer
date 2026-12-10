@@ -10,15 +10,28 @@ For hosting, use the Cloudflare sample and its repeatable `.env.*` → GitHub
 secret → deployment flow in the [shared deployment guide](../deploy).
 Setup requires no GitHub settings-page
 entry. The workflows check health/auth by default; sending one test email is opt-in.
-After the run succeeds, follow [After deployment](../deploy#4-after-deployment)
+After the run succeeds, follow [After deployment](../deploy/README.md#4-after-deployment)
 for the URL, first real email, backend integration, and troubleshooting.
+
+## Provider onboarding
+
+Select endpoints/auth using the [provider matrix](../../CLIENT-INTEGRATION.md#provider-compatibility--profile-reference).
+Use `probe()` for TLS/EHLO, then an authorized live smoke for authentication and
+SMTP acceptance. Automated suites do not establish live compatibility with your
+tenant. Never automatically repeat a send after `delivery_unknown` or an
+unconfirmed HTTP result. These guides use the 0.9.0 bounded streaming core;
+[R2/stream integration](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2)
+is server-side code, not a JSON upload format.
 
 ## Env
 
 Start from the root `env.example` and copy the sections you need into a local
 ignored env file.
 
-Ignored runtime env file: `sample/deno-smtp/.env.production`
+The commands below use the root ignored `.env` through the existing direnv
+workflow. An ignored `sample/deno-smtp/.env.production` is an optional storage
+location; these commands do not automatically load that file. Deliver its
+settings through your host environment if you use it.
 
 ```env
 SMTP_HOST=smtp.example.com

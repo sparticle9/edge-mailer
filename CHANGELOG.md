@@ -2,6 +2,10 @@
 
 ## 0.9.0
 
+- Add the provider compatibility/profile reference matrix, align integration and
+  deployment guides for bounded 0.9.0 streaming, and upgrade the packaged agent
+  skill, `llms.txt`, and copy-paste integration/deployment prompts.
+
 - Add bounded streaming SMTP `DATA` composition for `ReadableStream<Uint8Array>`
   and `Blob` attachments (`Email.streamMessageChunks()`,
   `Email.streamSmtpDataChunks()`, `Email.estimateMessageSize()`,

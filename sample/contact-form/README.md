@@ -7,6 +7,17 @@ and atomic D1 limits: five attempts per IP per UTC hour, 100 globally per hour.
 Rejected challenges consume the budget. Hourly IP keys use a secret HMAC; raw
 IPs and form contents are not stored in D1. Counters expire and cron removes them.
 
+## Library version and scope
+
+This starter uses the 0.9.0 library from the repository. Follow the
+[provider reference](../../CLIENT-INTEGRATION.md#provider-compatibility--profile-reference)
+when selecting your relay; `probe()` checks capabilities, while an authorized
+send verifies credentials/acceptance. Historical 0.8.5 scenario verdicts below
+are not a new deployment verdict. This starter accepts text-only messages with
+its own input bounds; it does not read `SMTP_MAX_*` or `SAMPLE_MAX_BODY_BYTES`.
+If adding attachments, configure programmatic `limits`, handle
+`MailSizeLimitError`, and follow the [streaming/DKIM boundary](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
+
 ## Run from a clean clone
 
 From the repository root:
@@ -35,6 +46,11 @@ when real SMTP credentials are supplied. The automated suite uses synthetic
 values and injected SMTP/challenge outcomes; it sends no external email.
 
 ## Deploy your own instance
+
+Run these commands from `sample/contact-form` after the local setup above.
+The shared `deploy-cloudflare.yml` workflow deploys the SMTP sample only, not
+this starter. Provision resources and send test mail only within the selected
+account and recipient scope.
 
 ```sh
 pnpm exec wrangler d1 create edge-mailer-contact-form

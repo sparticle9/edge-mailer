@@ -5,6 +5,17 @@ consumer claims and sends up to five messages every five minutes, then persists
 SMTP acceptance or a bounded retry/dead-letter/unknown outcome. No external queue
 is required: the D1 outbox is the durable work queue.
 
+## Library version and scope
+
+This starter uses the 0.9.0 library from the repository. Follow the
+[provider reference](../../CLIENT-INTEGRATION.md#provider-compatibility--profile-reference)
+when selecting your relay; `probe()` checks capabilities, while an authorized
+send verifies credentials/acceptance. Historical 0.8.5 scenario verdicts below
+are not a new deployment verdict. This starter accepts text-only messages with
+its own input bounds; it does not read `SMTP_MAX_*` or `SAMPLE_MAX_BODY_BYTES`.
+If adding attachments, configure programmatic `limits`, handle
+`MailSizeLimitError`, and follow the [streaming/DKIM boundary](../../CLIENT-INTEGRATION.md#bounded-streaming-attachments-readablestream--r2).
+
 ## Run from a clean clone
 
 From the repository root:
@@ -102,6 +113,11 @@ Exhausted/permanent errors require fixing the cause and an explicit new business
 operation/key; the starter does not reset retry budgets silently.
 
 ## Deploy and integrate
+
+Run these commands from `sample/durable-outbox` after the local setup above.
+The shared `deploy-cloudflare.yml` workflow deploys the SMTP sample only, not
+this starter. Provision resources and send test mail only within the selected
+account and recipient scope.
 
 ```sh
 pnpm exec wrangler d1 create edge-mailer-durable-outbox

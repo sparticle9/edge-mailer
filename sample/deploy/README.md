@@ -71,7 +71,9 @@ Explicit limits must satisfy per-attachment ≤ total attachment ≤ message byt
 Streaming is always bounded, never unlimited. A mid-stream overflow cancels the
 source reader and aborts the socket without the final `.` terminator.
 `SAMPLE_MAX_BODY_BYTES` is independent of SMTP limits: oversized JSON returns
-HTTP 400 with the configured byte ceiling. JSON cannot carry a live stream;
+HTTP 400 with the configured byte ceiling. The Worker `/dry-run` endpoint
+returns HTTP 413 for composed-message or attachment `MailSizeLimitError`.
+JSON cannot carry a live stream;
 use server-side code for streamed object-storage attachments.
 
 Local RSA DKIM hashes the body before headers and rejects single-pass
@@ -247,6 +249,27 @@ them. Raw provider CLI output is deliberately withheld because it may contain
 runtime settings; errors identify the failed stage. Use the provider dashboard
 or a private local session for detailed troubleshooting. The deployed URL is
 printed in public Actions logs.
+
+## AI Agent Deployment Prompt
+
+```text
+Deploy sample/cloudflare-worker-smtp using sample/deploy/README.md in my selected
+repository/account. Confirm OWNER/REPO, default branch, Worker name, and optional
+domain before changes. Use the explicitly selected ignored .env.deploy.cloudflare;
+never print its contents, credentials, or tokens. Run pnpm install --frozen-lockfile
+and pnpm run test:deploy. Validate first:
+pnpm deploy:setup cloudflare --env-file .env.deploy.cloudflare --repo OWNER/REPO
+Within my authorized deployment scope, upload the allowlisted bundle:
+pnpm deploy:setup cloudflare --env-file .env.deploy.cloudflare --repo OWNER/REPO --apply
+Then deploy with zero test emails by default:
+gh workflow run deploy-cloudflare.yml --repo OWNER/REPO
+Check the completed workflow's deployed health and unauthenticated 401 verdict.
+Only if I opt in to one real send to the configured SMTP_TO recipient, use:
+gh workflow run deploy-cloudflare.yml --repo OWNER/REPO -f send_test_email=true
+This redeploys and attempts one send; never automatically retry an unconfirmed
+result. Report deployment, SMTP acceptance, and mailbox receipt separately.
+The workflow does not deploy contact-form or durable-outbox; use their guides.
+```
 
 ## Verification
 

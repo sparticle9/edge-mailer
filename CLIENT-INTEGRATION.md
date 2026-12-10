@@ -14,7 +14,7 @@ import { EdgeMailer } from 'edge-mailer/cloudflare'
 Deno:
 
 ```ts
-import { DenoMailer } from 'edge-mailer/deno'
+import { DenoMailer } from 'jsr:@sparticle9/edge-mailer/deno'
 ```
 
 The default package entrypoint remains Cloudflare-compatible:
@@ -26,6 +26,38 @@ import { EdgeMailer } from 'edge-mailer'
 The default npm entrypoint imports `cloudflare:sockets`, so it is not intended
 to load directly in plain Node.js. Use a runtime-specific subpath for non-
 Cloudflare environments.
+
+## Provider Compatibility & Profile Reference
+
+These are configuration profiles, **not dated live-send verdicts**. Defaults
+are backed by the library's protocol/runtime suite; no row claims a live test
+of your provider, tenant, or relay. Start with `probe()` for TLS/EHLO capabilities,
+then use the repository's smoke scripts with an authorized recipient to verify
+credentials and SMTP acceptance. A probe does not authenticate credentials or send mail, and SMTP
+acceptance is not proof of inbox placement.
+
+| Provider                            | Helper                   | Port & TLS                                                           | Auth                                                       | Verification & Key Prerequisites / Quirks                                                                                                                                                                                                            |
+| ----------------------------------- | ------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Amazon SES SMTP                     | `sesSmtpProfile`         | `email-smtp.<region>.amazonaws.com:587` STARTTLS; `465` implicit TLS | `PLAIN` / `LOGIN`                                          | Set the region (helper defaults to `us-east-1`); SMTP credentials differ from AWS IAM access keys. Verify sending identity and sandbox recipient restrictions. Provider-managed DKIM recommended.                                                    |
+| Google Workspace                    | `googleWorkspaceProfile` | `smtp.gmail.com:587` STARTTLS                                        | `XOAUTH2`; App Password with `PLAIN` / `LOGIN`             | Helper defaults to XOAUTH2. Tokens need `https://mail.google.com/`; App Password availability depends on account/admin policy and requires an explicit password auth override.                                                                       |
+| Microsoft 365 / Exchange Online     | `microsoft365Profile`    | `smtp.office365.com:587` STARTTLS                                    | `XOAUTH2`; `LOGIN` only where basic auth remains permitted | Delegated tokens need `https://outlook.office.com/SMTP.Send`. Tenant and mailbox SMTP AUTH policy must permit the connection (mailbox overrides apply). Consumer Outlook often disables SMTP AUTH; this profile is not a consumer-account guarantee. |
+| Yandex SMTP                         | `yandexSmtpProfile`      | `smtp.yandex.com:465` implicit TLS                                   | `XOAUTH2` / `PLAIN` / `LOGIN`                              | Enable mail-client access and app-password/OAuth access as required; verify advertised AUTH and account sending limits. Helper preferences do not prove every mechanism is enabled for your account.                                                 |
+| Custom / Postfix / self-hosted SMTP | `customSmtpProfile`      | Your host: `587` / `2525` STARTTLS; `465` implicit TLS               | `PLAIN` / `LOGIN`; configurable `CRAM-MD5` / `XOAUTH2`     | Defaults to `587`, STARTTLS enabled, `require-tls`, and PLAIN/LOGIN. Set explicit TLS and auth preferences; verify relay permissions, certificates, EHLO capabilities, and sender policy.                                                            |
+
+Helpers are exported from both runtime entrypoints. `authType` uses lowercase
+values, for example `['plain', 'login']`; set only the mechanisms appropriate to
+your credential. Google App Password users must override `authType`; for token
+profiles, prefer explicit `authType: 'xoauth2'`. When switching to port `465`,
+set **all** of `port: 465`, `secure: true`, `startTls: false`, and
+`tlsPolicy: 'require-tls'`. For `587` / `2525`, use `secure: false`,
+`startTls: true`, and `tlsPolicy: 'require-starttls'`; changing the port alone
+does not recompute the helper's TLS defaults. Add `limits` and `signal` to the
+returned mailer config, not to the helper options.
+
+Provider references: [SES SMTP credentials](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html),
+[Google SMTP](https://developers.google.com/workspace/gmail/imap/imap-smtp),
+[Exchange Online SMTP AUTH policy](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/authenticated-client-smtp-submission),
+and [Yandex mail-client settings](https://yandex.com/support/yandex-360/business/mail/en/mail-clients/mail-clients-troubleshooting).
 
 ## Minimal Send
 
@@ -525,7 +557,10 @@ overflow cancels the source reader and aborts the socket without sending the fin
 Local RSA DKIM requires a body hash before headers and rejects single-pass
 `ReadableStream` content. Leave `config.dkim` unset for provider-managed DKIM,
 or use bounded `Blob` / `Uint8Array` content within `limits` for local signing.
-The SMTP HTTP samples expose equivalent `SMTP_MAX_*` env overrides, plus the
+The SMTP HTTP samples map `SMTP_MAX_ATTACHMENT_BYTES` to `maxAttachmentBytes`,
+`SMTP_MAX_TOTAL_ATTACHMENT_BYTES` to `maxTotalAttachmentBytes`,
+`SMTP_MAX_MESSAGE_BYTES` to `maxMessageBytes`, and `SMTP_MAX_ATTACHMENTS` to
+`maxAttachments`, plus the
 independent `SAMPLE_MAX_BODY_BYTES` JSON request ceiling (1 MiB by default).
 JSON cannot carry a live `ReadableStream`; integrate R2 in server-side code.
 
@@ -537,7 +572,7 @@ message.
 
 Supported SMTP features:
 
-- `AUTH PLAIN`, `AUTH LOGIN`, and `AUTH CRAM-MD5`
+- `AUTH PLAIN`, `AUTH LOGIN`, `AUTH CRAM-MD5`, and `AUTH XOAUTH2`
 - `STARTTLS` and implicit TLS
 - `PIPELINING`
 - Enhanced status code parsing from server replies
@@ -646,6 +681,40 @@ Use `responseCode` and `enhancedStatusCode` for provider-specific routing, and
 use the stage, reason, and retry hint together. A missing final DATA reply is
 `delivery_unknown`: the server may already have accepted the message. Reconcile
 the attempt before retrying. See [USE-CASES.md](USE-CASES.md) for queue guidance.
+
+### Retry routing reference
+
+| Failure / routing fields                                                                     | Application action                                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reason: 'delivery_unknown'`                                                                 | Hold and reconcile with provider logs using message/attempt IDs before any retry, regardless of other hints.                                                                        |
+| `retryHint: 'retry'`, e.g. explicit transient rejection, `connect_failed`, or `rate_limited` | Retry only a known non-accepted attempt, with backoff, a finite budget, and a fresh attachment stream.                                                                              |
+| `auth_expired_token` / `nextAction: 'refresh_token'`                                         | Refresh outside the library; retry only after fixing the token and checking the attempt outcome.                                                                                    |
+| `auth_failed`, `auth_invalid_scope`, `auth_disabled`, or `tls_failed`                        | Follow `check_credentials`, `check_server_policy`, or `check_starttls`; stop automatic retries until configuration is corrected.                                                    |
+| Sender/recipient/DATA rejection or `unsupported_extension`                                   | Inspect response code and `nextAction` (`check_sender`, `check_recipient`, `check_message`, `reduce_message_size`, or `check_server_policy`); permanent failures are not retryable. |
+| `aborted`, `client_closed`, or `retryHint: 'unknown'`                                        | Do not blindly retry; reconcile if submission might have occurred. `nextAction: 'none'` is not proof of non-delivery.                                                               |
+| `MailSizeLimitError` directly or in `SMTPError.cause`                                        | Inspect `limit`, `max`, and `actual`; reduce content or use a download link. Do not retry the unchanged message.                                                                    |
+
+Treat `reason`, `retryHint`, `nextAction`, stage, and response code together;
+hints do not override ambiguous acceptance. Log selected status fields only,
+not raw server responses, tokens, bodies, or recipient lists.
+
+## AI Agent Integration Prompt
+
+```text
+Integrate Edge Mailer 0.9.0 into this app using CLIENT-INTEGRATION.md and
+.agents/skills/edge-mailer/SKILL.md. Install with pnpm add edge-mailer for Workers,
+or deno add jsr:@sparticle9/edge-mailer for Deno, and select the matching import.
+Keep SMTP config and credentials server-side; choose the provider helper and
+explicit TLS/auth policy. Add an onboarding probe() (no message submission).
+Set bounded limits for attachment bytes, total bytes, composed MIME bytes, and
+count; pass AbortSignal and close sessions/pools in finally. If R2 or another
+ReadableStream attachment is needed, pass its body and size, use provider-managed
+DKIM, and reopen it for a deliberate retry. Handle direct/wrapped MailSizeLimitError.
+Route SMTPError.reason/retryHint/nextAction without parsing strings; persist
+attempt/message IDs and reconcile delivery_unknown before retrying. Run local
+checks with synthetic data and report results. Do not access secret files,
+deploy, or send real email without authorization for the specific action.
+```
 
 ## SMTP Core Verification
 
