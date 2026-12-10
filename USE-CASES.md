@@ -162,10 +162,11 @@ inbox-delivery guarantee.
 - **Richer calendars:** UTC `YYYYMMDDTHHMMSSZ` and all-day `YYYYMMDD` are
   supported with matching start/end types. `TZID` / `VTIMEZONE` conversion,
   `RRULE` recurrence, and `VALARM` reminders are not built in.
-- **High-fanout pool controls & stream-source deadlines:** `maxConnections`,
-  cancellation, and per-write `socketTimeoutMs` deadlines are supported;
-  wait-queue caps (`maxWaiters`) and attachment-source read deadlines remain
-  deferred (bound slow attachment streams with `AbortSignal`).
+- **High-fanout pool controls:** `maxConnections` and cancellation are
+  supported. `socketTimeoutMs` bounds each socket write (SMTP commands and
+  streamed `DATA`) and each attachment-stream read during `DATA`. Stalled
+  reads abort the socket without a final `.` terminator or `RSET`.
+  Only pool wait-queue caps (`maxWaiters`) remain deferred.
 - **More runtime adapters:** native outbound TCP/STARTTLS runtimes can integrate
   through `EdgeSocketConnector`. The Deno adapter remains supported through
   Deno's announced October 2027 maintenance window, then will be re-evaluated.

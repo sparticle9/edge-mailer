@@ -3,9 +3,9 @@ import { LogLevel } from '../../src/logger'
 import {
   EdgeMailer,
   type EdgeMailerOptions,
-  type MailObservationEvent,
   type SmtpSendReceipt,
 } from '../../src/mailer'
+import type { MailObservationEvent } from '../../src/observation'
 
 type SmokeRequest =
   | {
@@ -108,6 +108,7 @@ export default {
         }
       }
 
+      if (!('email' in body)) throw new Error('Invalid send request')
       const receipt = await EdgeMailer.send(config, body.email)
 
       return Response.json({

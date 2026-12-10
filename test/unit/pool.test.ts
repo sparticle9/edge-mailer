@@ -39,6 +39,7 @@ const receipt: SmtpSendReceipt = {
   rejected: [],
   response: '250 Message accepted',
   responseCode: 250,
+  tlsMode: 'starttls',
   size: 512,
   durationMs: 1,
   toJSON() {
@@ -51,6 +52,7 @@ const receipt: SmtpSendReceipt = {
       response: this.response,
       responseCode: this.responseCode,
       enhancedStatusCode: this.enhancedStatusCode,
+      tlsMode: this.tlsMode,
       size: this.size,
       durationMs: this.durationMs,
     }

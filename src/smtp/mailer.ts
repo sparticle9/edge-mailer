@@ -2016,6 +2016,38 @@ export class SmtpMailer {
     return transaction
   }
 
+  private async nextStreamChunk(
+    stream: ReturnType<Email['streamSmtpDataChunks']>,
+    signal?: AbortSignal,
+  ) {
+    this.throwIfAborted(signal, 'body')
+    const next = stream.next()
+    // A timed-out or aborted read can still reject after DATA is abandoned.
+    void next.catch(() => undefined)
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await this.withAbort(
+        Promise.race([
+          next,
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => {
+              reject(
+                new SMTPError('Attachment stream read timeout!', {
+                  stage: 'body',
+                  command: '<message body>',
+                }),
+              )
+            }, this.socketTimeoutMs)
+          }),
+        ]),
+        signal,
+        'body',
+      )
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+    }
+  }
+
   private async body(prepared: PreparedEmail, signal?: AbortSignal) {
     const stream =
       prepared.data === undefined
@@ -2029,7 +2061,7 @@ export class SmtpMailer {
       this.throwIfAborted(signal, 'body')
       if (stream) {
         while (true) {
-          const step = await this.withAbort(stream.next(), signal, 'body')
+          const step = await this.nextStreamChunk(stream, signal)
           if (step.done) {
             actualSize = step.value.size
             break

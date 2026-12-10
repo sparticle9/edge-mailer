@@ -94,10 +94,11 @@ each relay using `probe()` and the repository's smoke scripts
 - iCalendar supports UTC `YYYYMMDDTHHMMSSZ` and all-day `YYYYMMDD` with
   matching start/end types. `TZID` / `VTIMEZONE` conversion, `RRULE`
   recurrence, and `VALARM` reminders are not built in.
-- Pools bound `maxConnections`, support cancellation, and enforce per-write
-  `socketTimeoutMs` deadlines on SMTP commands and streamed `DATA`. High-fanout
-  wait-queue caps (`maxWaiters`) and attachment-source read deadlines remain
-  deferred (bound slow attachment streams with `AbortSignal`).
+- Pools bound `maxConnections` and support cancellation. `socketTimeoutMs`
+  bounds each socket write (SMTP commands and streamed `DATA`) and each
+  attachment-stream read during `DATA`. Stalled reads abort the socket without
+  a final `.` terminator or `RSET`. Only high-fanout pool wait-queue caps
+  (`maxWaiters`) remain deferred.
 - Additional runtimes need native outbound TCP/STARTTLS and an
   `EdgeSocketConnector` adapter. The Deno adapter remains supported through
   Deno's announced October 2027 maintenance window and will be re-evaluated

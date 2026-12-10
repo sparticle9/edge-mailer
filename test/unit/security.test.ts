@@ -384,7 +384,7 @@ async function verifyDkim(raw: string, publicKey: CryptoKey) {
     .split('\r\n')
     .map(line => line.replace(/[ \t]+/g, ' ').replace(/ +$/, ''))
   while (bodyLines.at(-1) === '') bodyLines.pop()
-  const body = bodyLines.join('\r\n') + '\r\n'
+  const body = `${bodyLines.join('\r\n')}\r\n`
   const encoder = new TextEncoder()
   const digest = new Uint8Array(
     await crypto.subtle.digest('SHA-256', encoder.encode(body)),
@@ -424,7 +424,7 @@ describe('independent DKIM interoperability', () => {
   it.each([2048, 4096])(
     'verifies folded RSA-SHA256 signatures with %i-bit keys',
     async modulusLength => {
-      const keyPair = await crypto.subtle.generateKey(
+      const keyPair = (await crypto.subtle.generateKey(
         {
           name: 'RSASSA-PKCS1-v1_5',
           modulusLength,
@@ -433,9 +433,12 @@ describe('independent DKIM interoperability', () => {
         },
         true,
         ['sign', 'verify'],
-      )
+      )) as CryptoKeyPair
       const der = new Uint8Array(
-        await crypto.subtle.exportKey('pkcs8', keyPair.privateKey),
+        (await crypto.subtle.exportKey(
+          'pkcs8',
+          keyPair.privateKey,
+        )) as ArrayBuffer,
       )
       const label = 'PRIVATE KEY'
       const body = btoa(

@@ -26,7 +26,7 @@ import type { EmailOptions } from '../../src/email'
 import rateSchema from '../../sample/contact-form/migrations/0001_rate_limits.sql?raw'
 import outboxSchema from '../../sample/durable-outbox/migrations/0001_outbox.sql?raw'
 
-const db = (env as { STARTER_DB: D1Database }).STARTER_DB
+const db = env.STARTER_DB
 const config = {
   DB: db,
   SMTP_HOST: 'smtp.example.com',
@@ -64,7 +64,7 @@ const mail: EmailOptions = {
 function contact(
   data: unknown = payload,
   headers: Record<string, string> = {},
-) {
+): Request<unknown, IncomingRequestCfProperties> {
   return new Request('https://contact.example.com/contact', {
     method: 'POST',
     headers: {
@@ -119,15 +119,13 @@ describe('contact form acceptance scenarios', () => {
     expect(response.headers.get('content-security-policy')).toContain(
       "frame-ancestors 'none'",
     )
-    const verifyFetch = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(
-        Response.json({
-          success: true,
-          action: 'contact',
-          hostname: 'contact.example.com',
-        }),
-      )
+    const verifyFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
+        success: true,
+        action: 'contact',
+        hostname: 'contact.example.com',
+      }),
+    )
     const send = vi
       .spyOn(EdgeMailer, 'send')
       .mockResolvedValue({ ...receipt } as Awaited<

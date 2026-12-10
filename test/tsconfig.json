@@ -3,8 +3,15 @@
   "compilerOptions": {
     "types": [
       "@cloudflare/workers-types/experimental",
-      "@cloudflare/vitest-pool-workers"
+      "@cloudflare/vitest-plugin/types",
+      "node",
+      "vite/client"
     ]
   },
-  "include": ["./**/*.ts"]
+  "include": [
+    "./**/*.ts",
+    "../sample/contact-form/worker-configuration.d.ts",
+    "../sample/durable-outbox/worker-configuration.d.ts"
+  ],
+  "exclude": ["./deno/**"]
 }

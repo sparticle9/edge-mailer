@@ -199,9 +199,10 @@ describe('MIME interoperability', () => {
               ? parseInt(token.slice(1), 16)
               : token.charCodeAt(0),
           )
-        return new TextDecoder('utf-8', { fatal: true }).decode(
-          new Uint8Array(bytes),
-        )
+        return new TextDecoder('utf-8', {
+          fatal: true,
+          ignoreBOM: false,
+        }).decode(new Uint8Array(bytes))
       })
       .join('')
     expect(decoded).toBe(input)
@@ -743,7 +744,7 @@ describe('Email', () => {
         },
         {
           filename: 'array-buffer.txt',
-          content: arrayBufferBody.buffer.slice(0),
+          content: new Uint8Array(arrayBufferBody).buffer,
         },
         {
           filename: 'view.txt',
@@ -753,7 +754,7 @@ describe('Email', () => {
     })
 
     const msg = extract(email.getEmailData())
-    expect(msg.attachments.map(attachment => attachment.body)).toEqual([
+    expect(msg.attachments?.map(attachment => attachment.body)).toEqual([
       'Uint8Array raw body',
       'ArrayBuffer raw body',
       'DataView body',
@@ -781,7 +782,7 @@ describe('Email', () => {
     const data = await email.getEmailDataAsync()
     expect(data).toContain('Content-Type: text/plain; name="blob.dat"')
     const msg = extract(data)
-    expect(msg.attachments[0].body).toBe('Blob body')
+    expect(msg.attachments?.[0].body).toBe('Blob body')
   })
 
   it('should support inline attachments and richer transfer encodings', () => {
@@ -1364,7 +1365,10 @@ describe('bounded streaming MIME and SMTP DATA', () => {
   it('preserves raw ArrayBuffer and offset view parity', async () => {
     const backing = bytes('xxhello worldyy')
     const email = basic([
-      { filename: 'buffer.bin', content: backing.buffer.slice(2, -2) },
+      {
+        filename: 'buffer.bin',
+        content: new Uint8Array(backing.slice(2, -2)).buffer,
+      },
       { filename: 'view.bin', content: new DataView(backing.buffer, 2, 11) },
     ])
     expect((await collect(email.streamMessageChunks())).text).toBe(
@@ -1487,7 +1491,11 @@ describe('bounded streaming MIME and SMTP DATA', () => {
       () => collect(email.streamMessageChunks(options)),
       () => collect(email.streamSmtpDataChunks(options)),
     ]) {
-      await expect(Promise.resolve().then(run)).rejects.toMatchObject({
+      await expect(
+        Promise.resolve().then(async () => {
+          await run()
+        }),
+      ).rejects.toMatchObject({
         limit: 'maxAttachmentBytes',
         max: 100,
         actual: 101,

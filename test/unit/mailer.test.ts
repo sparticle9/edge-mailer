@@ -18,7 +18,7 @@ describe('EdgeMailer', () => {
   const decodeWrite = (value: Uint8Array) => Buffer.from(value).toString()
   const base64 = (value: string) =>
     Buffer.from(value, 'utf8').toString('base64')
-  const writtenLines = () =>
+  const writtenLines = (): string[] =>
     mockWriter.write.mock.calls.map(([arg]: any[]) => decodeWrite(arg))
   const pem = (label: string, data: ArrayBuffer) => {
     const base64 = Buffer.from(data).toString('base64')
@@ -26,7 +26,7 @@ describe('EdgeMailer', () => {
     return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----`
   }
   const generateDkimPrivateKey = async () => {
-    const keyPair = await crypto.subtle.generateKey(
+    const keyPair = (await crypto.subtle.generateKey(
       {
         name: 'RSASSA-PKCS1-v1_5',
         modulusLength: 1024,
@@ -35,10 +35,13 @@ describe('EdgeMailer', () => {
       },
       true,
       ['sign', 'verify'],
-    )
+    )) as CryptoKeyPair
     return pem(
       'PRIVATE KEY',
-      await crypto.subtle.exportKey('pkcs8', keyPair.privateKey),
+      (await crypto.subtle.exportKey(
+        'pkcs8',
+        keyPair.privateKey,
+      )) as ArrayBuffer,
     )
   }
 
@@ -509,6 +512,81 @@ describe('EdgeMailer', () => {
       expect(writtenLines().join('')).not.toContain('\r\n.\r\n')
       expect(writtenLines()).not.toContain('RSET\r\n')
     })
+
+    it('times out a stalled attachment read without terminating or resetting DATA', async () => {
+      greet()
+      acceptData()
+      const pull = vi.fn(() => new Promise<void>(() => {}))
+      const input = new ReadableStream<Uint8Array>({ pull })
+      const mailer = await EdgeMailer.connect(config)
+      const started = Date.now()
+      const result = mailer.send({
+        ...message,
+        attachments: [{ filename: 'stalled.bin', content: input }],
+      })
+      await expect(result).rejects.toBeInstanceOf(SMTPError)
+      await expect(result).rejects.toMatchObject({
+        stage: 'body',
+        command: '<message body>',
+        message: 'Attachment stream read timeout!',
+      })
+      expect(Date.now() - started).toBeLessThan(1000)
+      expect(pull).toHaveBeenCalledOnce()
+      expect(mockSocket.close).toHaveBeenCalled()
+      expect(mailer.isActive()).toBe(false)
+      expect(writtenLines().join('')).not.toContain('\r\n.\r\n')
+      expect(writtenLines()).not.toContain('RSET\r\n')
+      await mailer.close()
+      expect(writtenLines()).not.toContain('QUIT\r\n')
+    }, 1500)
+
+    it.each(['timeout', 'abort'] as const)(
+      'observes a late attachment read rejection after %s',
+      async mode => {
+        greet()
+        acceptData()
+        let rejectPull!: (error: Error) => void
+        let startedPull!: () => void
+        const pulling = new Promise<void>(resolve => {
+          startedPull = resolve
+        })
+        const input = new ReadableStream<Uint8Array>(
+          {
+            pull() {
+              startedPull()
+              return new Promise<void>((_, reject) => {
+                rejectPull = reject
+              })
+            },
+          },
+          { highWaterMark: 0 },
+        )
+        const controller = new AbortController()
+        const mailer = await EdgeMailer.connect(config)
+        const result = mailer.send(
+          {
+            ...message,
+            attachments: [{ filename: 'late.bin', content: input }],
+          },
+          { signal: controller.signal },
+        )
+        const rejected = expect(result).rejects.toMatchObject(
+          mode === 'timeout'
+            ? { stage: 'body', message: 'Attachment stream read timeout!' }
+            : { reason: 'aborted' },
+        )
+        await pulling
+        if (mode === 'abort') controller.abort()
+        await rejected
+        rejectPull(new Error('late source failure'))
+        await vi.waitFor(() => expect(input.locked).toBe(false))
+        expect(mockSocket.close).toHaveBeenCalled()
+        expect(mailer.isActive()).toBe(false)
+        expect(writtenLines().join('')).not.toContain('\r\n.\r\n')
+        expect(writtenLines()).not.toContain('RSET\r\n')
+        await mailer.close()
+      },
+    )
 
     it('closes socket promptly on write timeout even when generator cleanup never settles', async () => {
       greet()
@@ -2796,7 +2874,7 @@ describe('EdgeMailer', () => {
       await bodyReadStartedPromise
       await mailer.close(new Error('shutdown'))
       expect(await firstHandled).toBeInstanceOf(Error)
-      expect((await secondHandled).message).toBe('shutdown')
+      expect(await secondHandled).toMatchObject({ message: 'shutdown' })
     })
   })
 

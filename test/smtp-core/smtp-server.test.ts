@@ -40,7 +40,7 @@ function wrapNodeSocket(
   opened: Promise<unknown>,
 ): EdgeSocket {
   return {
-    readable: Readable.toWeb(socket) as ReadableStream<Uint8Array>,
+    readable: Readable.toWeb(socket) as unknown as ReadableStream<Uint8Array>,
     writable: Writable.toWeb(socket) as WritableStream<Uint8Array>,
     opened,
     // Stream reads/writes report transport errors; this promise tracks closure only.

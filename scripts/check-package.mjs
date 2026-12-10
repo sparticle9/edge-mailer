@@ -73,7 +73,18 @@ try {
     }
   }
   const consumer = `
-import { EdgeMailer, cloudflareSocketConnector } from 'edge-mailer'
+import {
+  EdgeMailer,
+  cloudflareSocketConnector,
+  DEFAULT_MAIL_SIZE_LIMITS,
+  MailSizeLimitError,
+  resolveMailSizeLimits,
+  Email,
+  type EdgeMailerOptions,
+  type MailSizeLimits,
+  type EmailStreamOptions,
+  type EmailStreamResult,
+} from 'edge-mailer'
 import { EdgeMailer as CloudflareMailer } from 'edge-mailer/cloudflare'
 import { DenoMailer, createDenoSocketConnector } from 'edge-mailer/deno'
 export const cloudflareConnector = cloudflareSocketConnector
@@ -82,6 +93,54 @@ export const send = EdgeMailer.send
 export const sendCloudflare = CloudflareMailer.send
 export const sendDeno = DenoMailer.send
 export const pool = CloudflareMailer.createPool
+export const limits: MailSizeLimits = { ...DEFAULT_MAIL_SIZE_LIMITS }
+export const resolvedLimits = resolveMailSizeLimits(limits)
+export const options: EdgeMailerOptions = {
+  host: 'smtp.example.com',
+  port: 587,
+  limits,
+}
+export const limitError = new MailSizeLimitError('Attachment too large', {
+  limit: 'maxAttachmentBytes',
+  max: resolvedLimits.maxAttachmentBytes,
+  actual: resolvedLimits.maxAttachmentBytes + 1,
+})
+export function createEmail() {
+  return new Email({
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Packed streaming consumer',
+    text: 'Hello',
+    attachments: [{
+      filename: 'stream.bin',
+      content: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]))
+          controller.close()
+        },
+      }),
+      size: 3,
+    }],
+  })
+}
+export const estimatedSize: number | undefined =
+  createEmail().estimateMessageSize({ limits })
+export const streamOptions: EmailStreamOptions = {
+  limits,
+  signal: new AbortController().signal,
+}
+export const messageChunks: AsyncGenerator<Uint8Array, EmailStreamResult, void> =
+  createEmail().streamMessageChunks(streamOptions)
+export const smtpDataChunks: AsyncGenerator<Uint8Array, EmailStreamResult, void> =
+  createEmail().streamSmtpDataChunks(streamOptions)
+export async function consumeMessage(): Promise<EmailStreamResult> {
+  while (true) {
+    const step = await messageChunks.next()
+    if (step.done) return step.value
+    const chunk: Uint8Array = step.value
+    chunk.byteLength
+  }
+}
 `
   for (const extension of ['mts', 'cts']) {
     await writeFile(join(temporary, `consumer.${extension}`), consumer)
